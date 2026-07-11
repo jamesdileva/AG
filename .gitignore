@@ -1,0 +1,76 @@
+# --- Secrets ---
+.env
+.env.*
+
+# --- Python cache ---
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# --- Virtual environments ---
+.venv*/
+venv/
+triposr/
+stable-fast-3d/
+
+# --- Model files ---
+yolov8x-*.pt
+*.weights
+*.pth
+*.pt
+
+# --- Generated 3D outputs ---
+*.glb
+*.glb.meta
+*.gltf
+*.fbx
+*.obj
+
+# --- Unity artifacts ---
+*.unitypackage
+*.controller
+*.controller.meta
+*.prefab
+*.prefab.meta
+*.meta
+
+# --- Generated docs / planning ---
+docs/*.md
+docs/agent.md
+docs/master_reference*
+docs/potentialProblems*
+docs/sprints*
+docs/upgrades*
+docs/wishlist*
+docs/checkoutthis*
+docs/highleveloverview*
+docs/improvementideas*
+docs/techblueprint*
+docs/pipeline-production-roadmap*
+
+# --- Root-level generated files ---
+SUMMARY.md
+agent.md
+analyze_sheets.py
+extract_frames.py
+master_reference.md
+potentialProblems.md
+sprints.md
+upgrades.md
+wishlist.md
+architecture.md
+
+# --- Diagnostic scripts ---
+_diagnose*.py
+_verify_fix.py
+
+# --- IDE / OS ---
+.vs/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

@@ -1,0 +1,16 @@
+{
+  "clothing": {
+    "shirt": "hoodie",
+    "pants": "jeans",
+    "shoes": "boots",
+    "hat": "cap"
+  },
+  "hair": {
+    "style": "short",
+    "color": "black"
+  },
+  "accessories": {
+    "backpack": true,
+    "glasses": false
+  }
+}

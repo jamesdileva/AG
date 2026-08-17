@@ -1,6 +1,5 @@
 from __future__ import annotations
 import math
-import struct
 from typing import Any
 
 import numpy as np
@@ -15,21 +14,133 @@ def unwrap_mesh(
     weights: list[float] | None = None,
     indices: list[int] | None = None,
     resolution: int = TEXTURE_RESOLUTION,
+    angle_seams: bool = True,
 ) -> list[float]:
     nv = len(positions) // 3
     if nv == 0:
         return []
 
     pos_arr = np.array(positions, dtype=float).reshape(-1, 3)
+    nrm_arr = np.array(normals, dtype=float).reshape(-1, 3) if normals and len(normals) == nv * 3 else None
+    idx_arr = np.array(indices, dtype=int).reshape(-1, 3) if indices else None
 
+    islands: list[np.ndarray] = []
+
+    # Group by bone first (handles disconnected mesh topology).
     if joints and weights:
         bone_ids = _assign_primary_bones(nv, joints, weights)
-        islands = _unwrap_per_bone(pos_arr, bone_ids)
+        bone_islands = _unwrap_per_bone(pos_arr, bone_ids)
     else:
-        islands = [unwrap_cylindrical(pos_arr)]
+        bone_islands = [unwrap_cylindrical(pos_arr)]
+
+    # Further split bone islands at angle-based seams for better distortion.
+    if angle_seams and nrm_arr is not None and idx_arr is not None:
+        seams = _detect_seams(pos_arr, idx_arr, nrm_arr)
+        for bone_uv in bone_islands:
+            sub = _split_island_at_seams(bone_uv, seams, idx_arr)
+            islands.extend(sub)
+    else:
+        islands = bone_islands
 
     packed_uvs = _pack_islands(islands, nv, resolution)
     return packed_uvs
+
+
+def _detect_seams(
+    positions: np.ndarray,
+    indices: np.ndarray,
+    normals: np.ndarray,
+    angle_threshold: float = math.radians(40),
+) -> set[tuple[int, int]]:
+    """Identify edges where adjacent face normals exceed the threshold.
+
+    Returns a set of (min_vert, max_vert) tuples representing edges that
+    should be cut (seams) for UV unwrapping.
+    """
+    num_faces = indices.shape[0]
+    # Build edge → face map: each undirected edge → list of face indices
+    edge_faces: dict[tuple[int, int], list[int]] = {}
+    for fi in range(num_faces):
+        a, b, c = int(indices[fi, 0]), int(indices[fi, 1]), int(indices[fi, 2])
+        for e in ((min(a, b), max(a, b)), (min(b, c), max(b, c)), (min(c, a), max(c, a))):
+            edge_faces.setdefault(e, []).append(fi)
+
+    seams: set[tuple[int, int]] = set()
+    for edge, faces in edge_faces.items():
+        if len(faces) != 2:
+            seams.add(edge)
+            continue
+        f0, f1 = faces
+        n0 = normals[indices[f0].astype(int)].mean(axis=0)
+        n1 = normals[indices[f1].astype(int)].mean(axis=0)
+        n0n = np.linalg.norm(n0)
+        n1n = np.linalg.norm(n1)
+        if n0n > 1e-8 and n1n > 1e-8:
+            cos_a = np.dot(n0, n1) / (n0n * n1n)
+            cos_a = max(-1.0, min(1.0, cos_a))
+            angle = math.acos(cos_a)
+            if angle > angle_threshold:
+                seams.add(edge)
+    return seams
+
+
+def _split_island_at_seams(
+    island_uv: np.ndarray,
+    seams: set[tuple[int, int]],
+    indices: np.ndarray | None = None,
+) -> list[np.ndarray]:
+    """Split one bone island into sub-islands by cutting at seam edges.
+
+    Uses triangle ``indices`` to determine connectivity and ``seams`` as
+    cut edges. Verts NOT in this island have UV.x == -1.
+    """
+    mask = island_uv[:, 0] >= 0
+    vert_ids = np.where(mask)[0]
+    if len(vert_ids) < 4 or indices is None:
+        return [island_uv]
+
+    id_set = set(int(v) for v in vert_ids)
+    adj: dict[int, set[int]] = {v: set() for v in id_set}
+    num_faces = indices.shape[0]
+    for fi in range(num_faces):
+        a, b, c = int(indices[fi, 0]), int(indices[fi, 1]), int(indices[fi, 2])
+        for e in ((a, b), (b, c), (c, a)):
+            if e[0] not in id_set or e[1] not in id_set:
+                continue
+            emin, emax = (e[0], e[1]) if e[0] < e[1] else (e[1], e[0])
+            if (emin, emax) not in seams:
+                adj[e[0]].add(e[1])
+                adj[e[1]].add(e[0])
+
+    visited: set[int] = set()
+    components: list[list[int]] = []
+    for v in sorted(id_set):
+        if v in visited:
+            continue
+        stack = [v]
+        comp: list[int] = []
+        while stack:
+            cv = stack.pop()
+            if cv in visited:
+                continue
+            visited.add(cv)
+            comp.append(cv)
+            for nb in adj.get(cv, set()):
+                if nb not in visited:
+                    stack.append(nb)
+        if len(comp) >= 3:
+            components.append(comp)
+
+    if len(components) <= 1:
+        return [island_uv]
+
+    result: list[np.ndarray] = []
+    for comp in components:
+        new_uv = np.full_like(island_uv, -1.0)
+        idx = np.array(comp)
+        new_uv[idx] = island_uv[idx]
+        result.append(new_uv)
+    return result
 
 
 def _assign_primary_bones(

@@ -104,9 +104,9 @@ def _adjust_arms(skel: dict, ratios: dict, h: float):
                 uz2 + (hz - uz2) * lower_scale,
             )
         skel[lower] = (
-            ux2 + (lx - ux) * lower_scale,
-            uy2 + (ly - uy) * lower_scale,
-            uz2 + (lz - uz) * lower_scale,
+            ux2 + (lx - ux2) * lower_scale,
+            uy2 + (ly - uy2) * lower_scale,
+            uz2 + (lz - uz2) * lower_scale,
         )
 
 
@@ -140,9 +140,9 @@ def _adjust_legs(skel: dict, ratios: dict, h: float):
                 uz2 + (fz - uz2) * lower_scale,
             )
         skel[lower] = (
-            ux2 + (lx - ux) * lower_scale,
-            uy2 + (ly - uy) * lower_scale,
-            uz2 + (lz - uz) * lower_scale,
+            ux2 + (lx - ux2) * lower_scale,
+            uy2 + (ly - uy2) * lower_scale,
+            uz2 + (lz - uz2) * lower_scale,
         )
 
 

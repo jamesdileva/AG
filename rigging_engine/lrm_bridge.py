@@ -1,4 +1,5 @@
 from __future__ import annotations
+import json
 import os
 import subprocess
 import sys
@@ -19,6 +20,9 @@ class LRMResult:
     vertex_colors: np.ndarray | None = None
     uvs: np.ndarray | None = None
     textures: list[dict] | None = None
+    normal_map: bytes | None = None
+    metallic: float = 0.0
+    roughness: float = 1.0
     albedo_map: np.ndarray | None = None
     glb_path: str | None = None
 
@@ -50,7 +54,14 @@ class LRMBackend(ABC):
         ...
 
     @abstractmethod
-    def generate(self, image_path: str, device: str = "cpu") -> LRMResult:
+    def generate(
+        self,
+        image_path: str,
+        device: str = "cpu",
+        remesh: str = "none",
+        vertex_count: int = -1,
+        texture_resolution: int = 1024,
+    ) -> LRMResult:
         ...
 
     def estimate_vram_mb(self) -> int:
@@ -126,14 +137,47 @@ def auto_skin_mesh(
     return joints, weights
 
 
+def find_crotch_y(vertices: np.ndarray, skeleton_hips_y: float) -> float:
+    y_low = np.percentile(vertices[:, 1], 2)
+    y_high = np.percentile(vertices[:, 1], 98)
+    total_height = y_high - y_low
+    search_lo = skeleton_hips_y - total_height * 0.12
+    search_hi = skeleton_hips_y + total_height * 0.08
+    y_range = np.linspace(max(y_low, search_lo), min(y_high, search_hi), 100)
+    min_width = float('inf')
+    crotch_y = skeleton_hips_y
+    half_bin = total_height / 200
+    for y in y_range:
+        mask = np.abs(vertices[:, 1] - y) < half_bin
+        if not mask.any():
+            continue
+        xs = vertices[mask, 0]
+        width = xs.max() - xs.min()
+        if width < min_width:
+            min_width = width
+            crotch_y = y
+    return crotch_y
+
+
 def retarget_skeleton(
     skeleton: dict[str, tuple[float, float, float]],
     vertices: np.ndarray,
 ) -> dict[str, tuple[float, float, float]]:
-    bb_min = vertices.min(axis=0)
-    bb_max = vertices.max(axis=0)
-    bb_center = (bb_min + bb_max) / 2
-    bb_size = bb_max - bb_min
+    vert_y = vertices[:, 1]
+    y_low = np.percentile(vert_y, 2)
+    y_high = np.percentile(vert_y, 98)
+    bb_center_y = (y_low + y_high) / 2
+
+    bb_center = np.array([
+        (vertices[:, 0].min() + vertices[:, 0].max()) / 2,
+        bb_center_y,
+        (vertices[:, 2].min() + vertices[:, 2].max()) / 2,
+    ])
+    bb_size = np.array([
+        vertices[:, 0].max() - vertices[:, 0].min(),
+        y_high - y_low,
+        vertices[:, 2].max() - vertices[:, 2].min(),
+    ])
 
     skel_array = np.array([skeleton[b] for b in MECANIM_REQUIRED_15 if b in skeleton])
     skel_min = skel_array.min(axis=0)
@@ -162,7 +206,7 @@ def retarget_skeleton(
 
         result[bn] = (
             bb_center[0] + (x - skel_center[0]) * sx,
-            bb_min[1] + (y - skel_min[1]) * scale_y,
+            y_low + (y - skel_min[1]) * scale_y,
             bb_center[2] + (z - skel_center[2]) * scale_z,
         )
     return result
@@ -246,6 +290,30 @@ def load_mesh_from_glb(glb_path: str) -> dict[str, Any] | None:
     }
 
 
+def load_mesh_data(mesh_path: str, glb_path: str) -> dict[str, Any] | None:
+    """Load mesh data from JSON (preferred, original quality), fall back to GLB."""
+    if os.path.exists(mesh_path):
+        import json as _json
+        try:
+            with open(mesh_path, "r") as f:
+                data = _json.load(f)
+            nv = len(data.get("positions", [])) // 3
+            if nv == 0:
+                return None
+            return {
+                "positions": np.array(data["positions"], dtype=np.float32).reshape(-1, 3),
+                "normals": np.array(data.get("normals", []), dtype=np.float32).reshape(-1, 3) if data.get("normals") else np.zeros((nv, 3), dtype=np.float32),
+                "indices": np.array(data.get("indices", []), dtype=np.int32).flatten() if data.get("indices") else np.array([], dtype=np.int32),
+                "uvs": np.array(data.get("uvs", []), dtype=np.float32).reshape(-1, 2) if data.get("uvs") else np.zeros((nv, 2), dtype=np.float32),
+                "vertex_colors": None,
+                "has_vertex_colors": False,
+                "textures": [],
+            }
+        except Exception:
+            pass
+    return load_mesh_from_glb(glb_path)
+
+
 def check_vram_mb(device: str) -> int:
     if device != "cuda":
         return 0
@@ -275,79 +343,6 @@ def resolve_device(preferred: str = "auto", required_vram_mb: int = 0) -> str:
     return "cpu"
 
 
-class TripoSRBackend(LRMBackend):
-    name = "triposr"
-
-    def is_available(self) -> bool:
-        return bool(self._find_script())
-
-    def estimate_vram_mb(self) -> int:
-        return 2048
-
-    def _find_script(self) -> str:
-        base = os.path.dirname(os.path.dirname(__file__))
-        candidates = [
-            os.path.join(base, "triposr", "run.py"),
-            os.path.join(base, "TripoSR", "run.py"),
-        ]
-        for c in candidates:
-            if os.path.exists(c):
-                return c
-        return ""
-
-    def _find_python(self) -> str:
-        venv = os.path.join(
-            os.path.dirname(os.path.dirname(__file__)),
-            "triposr", ".venv", "Scripts", "python.exe"
-        )
-        if os.path.exists(venv):
-            return venv
-        return sys.executable
-
-    def generate(self, image_path: str, device: str = "cpu") -> LRMResult:
-        script = self._find_script()
-        if not script:
-            raise RuntimeError("TripoSR not found at expected paths")
-
-        out_dir = tempfile.mkdtemp(prefix="lrm_triposr_")
-        python_exe = self._find_python()
-
-        mc_res = 256
-        cmd = [
-            python_exe, script,
-            image_path,
-            "--device", device,
-            "--mc-resolution", str(mc_res),
-            "--output-dir", out_dir,
-            "--model-save-format", "glb",
-        ]
-        env = os.environ.copy()
-        env["PYTHONPATH"] = os.path.dirname(script)
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300, env=env)
-        if result.returncode != 0:
-            raise RuntimeError(f"TripoSR failed: {result.stderr[:500]}")
-
-        glb_path = None
-        for root, dirs, files in os.walk(out_dir):
-            for f in files:
-                if f.endswith(".glb"):
-                    glb_path = os.path.join(root, f)
-                    break
-
-        if not glb_path:
-            raise RuntimeError("TripoSR produced no .glb output")
-
-        mesh = load_mesh_from_glb(glb_path)
-        if mesh is None:
-            raise RuntimeError("Failed to parse TripoSR GLB output")
-
-        return LRMResult(
-            positions=mesh["positions"],
-            normals=mesh["normals"],
-            indices=mesh["indices"],
-            vertex_colors=mesh["vertex_colors"],
-            glb_path=glb_path,
-        )
 
 
 class SF3DBackend(LRMBackend):
@@ -381,7 +376,14 @@ class SF3DBackend(LRMBackend):
     def estimate_vram_mb(self) -> int:
         return 3072
 
-    def generate(self, image_path: str, device: str = "cpu") -> LRMResult:
+    def generate(
+        self,
+        image_path: str,
+        device: str = "cpu",
+        remesh: str = "none",
+        vertex_count: int = -1,
+        texture_resolution: int = 1024,
+    ) -> LRMResult:
         python_exe = self._venv_python
         script = self._worker_script
         if not python_exe or not script:
@@ -392,6 +394,10 @@ class SF3DBackend(LRMBackend):
 
         out_dir = tempfile.mkdtemp(prefix="lrm_sf3d_")
         glb_path = os.path.join(out_dir, "mesh.glb")
+        mesh_path = os.path.join(out_dir, "mesh.json")
+        tex_path = os.path.join(out_dir, "albedo.png")
+        normal_path = os.path.join(out_dir, "normal.png")
+        material_path = os.path.join(out_dir, "material.json")
         meta_path = os.path.join(out_dir, "meta.json")
         device_str = "cuda" if device == "cuda" else "cpu"
 
@@ -399,45 +405,101 @@ class SF3DBackend(LRMBackend):
             python_exe, script,
             image_path,
             "--output-glb", glb_path,
+            "--output-mesh", mesh_path,
+            "--output-tex", tex_path,
+            "--output-normal", normal_path,
+            "--output-material", material_path,
             "--output-meta", meta_path,
             "--device", device_str,
-            "--texture-resolution", "1024",
-            "--remesh", "none",
+            "--texture-resolution", str(texture_resolution),
+            "--remesh", remesh,
         ]
+        if vertex_count > 0:
+            cmd.extend(["--vertex-count", str(vertex_count)])
 
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
         if result.returncode != 0:
             raise RuntimeError(f"SF3D worker failed: {result.stderr[:500]}")
 
         if not os.path.exists(glb_path):
             raise RuntimeError("SF3D worker produced no .glb output")
 
+        # Load mesh data from GLB (unrolled vertices/UVs/normals have matching counts)
         mesh = load_mesh_from_glb(glb_path)
         if mesh is None:
-            raise RuntimeError("Failed to parse SF3D GLB output")
+            mesh = load_mesh_data(mesh_path, glb_path)
+        if mesh is None:
+            raise RuntimeError("Failed to parse SF3D mesh output")
+
+        # Load texture from the separate PNG file (original quality, saved before GLB export)
+        textures_data: list[dict] = []
+        if os.path.exists(tex_path):
+            with open(tex_path, "rb") as f:
+                textures_data.append({
+                    "mimeType": "image/png",
+                    "data": f.read(),
+                    "kind": "albedo",
+                })
+
+        # Normal map (huge visual-quality win for Unity PBR import)
+        normal_data: bytes | None = None
+        if os.path.exists(normal_path):
+            with open(normal_path, "rb") as f:
+                normal_data = f.read()
+            textures_data.append({
+                "mimeType": "image/png",
+                "data": normal_data,
+                "kind": "normal",
+            })
+
+        # Only fall back to GLB-embedded texture if no separate file exists
+        if not textures_data:
+            textures_data = list(mesh.get("textures") or [])
+
+        # Material scalars (metallic/roughness) from SF3D
+        metallic = 0.0
+        roughness = 1.0
+        if os.path.exists(material_path):
+            try:
+                with open(material_path) as f:
+                    mat = json.load(f)
+                metallic = float(mat.get("metallic", 0.0))
+                roughness = float(mat.get("roughness", 1.0))
+            except Exception:
+                pass
+
+        # Bake vertex colors from the texture for Mixamo/FBX compatibility
+        vc = mesh.get("vertex_colors")
+        uvs_arr = mesh.get("uvs")
+        if uvs_arr is not None and uvs_arr.shape[0] > 0 and os.path.exists(tex_path):
+            try:
+                vc = _bake_vertex_colors(tex_path, uvs_arr)
+            except Exception:
+                pass
 
         return LRMResult(
             positions=mesh["positions"],
             normals=mesh["normals"],
             indices=mesh["indices"],
-            vertex_colors=mesh["vertex_colors"],
-            uvs=mesh.get("uvs"),
-            textures=mesh.get("textures"),
+            vertex_colors=vc,
+            uvs=uvs_arr,
+            textures=textures_data,
+            normal_map=normal_data,
+            metallic=metallic,
+            roughness=roughness,
             glb_path=glb_path,
         )
 
 
 def get_backend(name: str = "auto") -> LRMBackend:
     if name == "auto":
-        for candidate in ["sf3d", "triposr"]:
-            cls = _backends.get(candidate)
-            if cls is not None:
-                inst = cls()
-                if inst.is_available():
-                    return inst
+        cls = _backends.get("sf3d")
+        if cls is not None:
+            inst = cls()
+            if inst.is_available():
+                return inst
         raise RuntimeError(
-            "No LRM backend available. Install SF3D (pip install stable-fast-3d) "
-            "or ensure TripoSR is set up at ../triposr/run.py"
+            "No SF3D backend available. Install with: pip install stable-fast-3d"
         )
 
     cls = _backends.get(name)
@@ -472,13 +534,17 @@ def build_lrm_mesh_data(
     backend: str = "auto",
     character_dna: dict | None = None,
     device: str = "auto",
+    remesh: str = "none",
+    vertex_count: int = -1,
+    texture_resolution: int = 1024,
 ) -> dict[str, Any] | None:
     resolved_device = resolve_device(device)
     final_device = device if device != "auto" else resolved_device
 
     try:
         backend_inst = get_backend(backend)
-    except RuntimeError:
+    except RuntimeError as e:
+        print(f"  AI mesh backend unavailable: {e}")
         return None
 
     required_vram = backend_inst.estimate_vram_mb()
@@ -489,11 +555,24 @@ def build_lrm_mesh_data(
     apply_dna_conditioning(character_dna)
 
     try:
-        result: LRMResult = backend_inst.generate(image_path, device=final_device)
-    except Exception:
+        result: LRMResult = backend_inst.generate(
+            image_path, device=final_device,
+            remesh=remesh, vertex_count=vertex_count,
+            texture_resolution=texture_resolution,
+        )
+    except Exception as e:
+        print(f"  AI mesh generation failed: {e}")
         return None
 
     retargeted = retarget_skeleton(rest_skeleton, result.positions)
+    crotch_y = find_crotch_y(result.positions, retargeted["Hips"][1])
+    y_range = np.percentile(result.positions[:, 1], 98) - np.percentile(result.positions[:, 1], 2)
+    shift = (crotch_y - retargeted["Hips"][1]) + y_range * 0.02
+    if abs(shift) > 1e-6:
+        retargeted = {
+            bn: (x, y + shift, z)
+            for bn, (x, y, z) in retargeted.items()
+        }
     joints, weights = auto_skin_mesh(result.positions, retargeted)
 
     all_pos = result.positions.flatten().tolist()
@@ -501,6 +580,19 @@ def build_lrm_mesh_data(
     all_jnt = list(joints)
     all_wgt = list(weights)
     all_idx = list(result.indices)
+
+    has_textures = bool(result.textures)
+
+    vertex_colors_list: list[float] = []
+    if not has_textures and result.positions.shape[0] > 0:
+        from .texture_generator import compute_vertex_colors
+        pos_flat = result.positions.flatten().tolist()
+        nrm_flat = result.normals.flatten().tolist() if result.normals is not None else []
+        vc = compute_vertex_colors(
+            pos_flat, image_path, normals=nrm_flat,
+            default_color=(0.7, 0.7, 0.7),
+        )
+        vertex_colors_list = list(vc)
 
     uvs_list: list[float] = []
     if result.uvs is not None:
@@ -516,11 +608,29 @@ def build_lrm_mesh_data(
         "all_idx": all_idx,
         "uvs": uvs_list,
         "textures": result.textures or [],
+        "normal_map": result.normal_map,
+        "metallic": result.metallic,
+        "roughness": result.roughness,
+        "vertex_colors": vertex_colors_list,
         "num_verts": result.num_verts,
         "num_idx": result.num_tris,
         "backend_used": backend_inst.__class__.name,
         "device_used": final_device,
     }
+
+
+def _bake_vertex_colors(tex_path: str, uvs: np.ndarray) -> np.ndarray:
+    """Sample texture at each vertex's UV coordinate to produce per-vertex RGBA colors."""
+    from PIL import Image
+    img = Image.open(tex_path).convert("RGBA")
+    w, h = img.size
+    arr = np.array(img, dtype=np.float32) / 255.0
+    uvs_clipped = np.clip(uvs, 0.0, 1.0)
+    px = (uvs_clipped[:, 0] * (w - 1)).astype(np.int32)
+    py = ((1.0 - uvs_clipped[:, 1]) * (h - 1)).astype(np.int32)
+    px = np.clip(px, 0, w - 1)
+    py = np.clip(py, 0, h - 1)
+    return arr[py, px]
 
 
 def get_available_backends_info() -> list[dict[str, Any]]:

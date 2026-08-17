@@ -1,194 +1,131 @@
 from __future__ import annotations
-import struct
+import time
+
 import numpy as np
-from rigging_engine.texture_generator import (
-    compute_vertex_colors,
-    generate_uv_coordinates,
-    generate_texture_map,
-    _synthesize_back_palette,
-    _average_image_color,
-    _hex_to_rgb,
-)
-from rigging_engine.gltf_exporter import build_gltf_with_mesh
+
+from rigging_engine import texture_generator as t
 
 
-def test_compute_vertex_colors_default():
-    positions = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0]
-    colors = compute_vertex_colors(positions, source_image_path=None, default_color=(0.5, 0.3, 0.1))
-    assert len(colors) == 6
-    assert colors == [0.5, 0.3, 0.1, 0.5, 0.3, 0.1]
+def _synthetic_mesh(nv: int = 2000):
+    rng = np.random.default_rng(0)
+    verts = (rng.random(nv * 3) * 2 - 1).tolist()
+    nrm = (rng.random(nv * 3) * 2 - 1).tolist()
+    cols = rng.random(nv * 3).tolist()
+    uvs = t.spherical_uvs(verts)
+    return verts, nrm, cols, uvs
 
 
-def test_compute_vertex_colors_from_image(tmp_path):
-    img_path = tmp_path / "test.png"
+def _png_header_ok(data: bytes) -> bool:
+    return data[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_png_bytes_vectorized():
+    buf = np.zeros((16, 16, 3), dtype=np.float64)
+    buf[:] = (10, 20, 30)
+    data = t._png_bytes(buf)
+    assert _png_header_ok(data)
+    # decode via PIL if available to confirm it's a real RGB PNG
     try:
         from PIL import Image
+        import io
+        img = Image.open(io.BytesIO(data))
+        assert img.size == (16, 16)
+        assert img.mode == "RGB"
     except ImportError:
-        return
-    img = Image.new("RGB", (4, 4), (255, 0, 0))
-    img.putpixel((2, 2), (0, 255, 0))
-    img.save(str(img_path))
-
-    positions = [0.0, 0.0, 0.0]
-    colors = compute_vertex_colors(positions, source_image_path=str(img_path))
-    assert len(colors) == 3
-    r, g, b = colors
-    assert 0.0 <= r <= 1.0
-    assert 0.0 <= g <= 1.0
-    assert 0.0 <= b <= 1.0
+        pass
 
 
-def test_generate_uv_coordinates():
-    positions = [0.0, 0.0, 0.0, 1.0, 1.0, 0.0]
-    uvs = generate_uv_coordinates(positions)
-    assert len(uvs) == 4
-    assert 0.0 <= uvs[0] <= 1.0
-    assert 0.0 <= uvs[1] <= 1.0
+def test_bake_albedo_valid_and_timed():
+    verts, nrm, cols, uvs = _synthetic_mesh()
+    s = time.perf_counter()
+    data = t.bake_albedo(verts, uvs, cols, 512)
+    dt = time.perf_counter() - s
+    assert _png_header_ok(data)
+    # A 512 bake should be fast (vectorized, no per-texel Python loop).
+    assert dt < 1.0, f"albedo bake too slow: {dt*1000:.0f} ms"
 
 
-def _synthetic_points():
-    return {
-        "Hips": (0.0, 0.0, 0.0),
-        "Spine": (0.0, 0.3, 0.0),
-        "Chest": (0.0, 0.6, 0.0),
-        "Neck": (0.0, 0.9, 0.0),
-        "Head": (0.0, 1.1, 0.0),
-        "LeftShoulder": (-0.2, 0.6, 0.0),
-        "LeftUpperArm": (-0.35, 0.55, 0.0),
-        "LeftLowerArm": (-0.5, 0.35, 0.0),
-        "LeftHand": (-0.6, 0.15, 0.0),
-        "RightShoulder": (0.2, 0.6, 0.0),
-        "RightUpperArm": (0.35, 0.55, 0.0),
-        "RightLowerArm": (0.5, 0.35, 0.0),
-        "RightHand": (0.6, 0.15, 0.0),
-        "LeftUpperLeg": (-0.15, -0.3, 0.0),
-        "LeftLowerLeg": (-0.15, -0.7, 0.0),
-        "LeftFoot": (-0.15, -1.0, 0.0),
-        "RightUpperLeg": (0.15, -0.3, 0.0),
-        "RightLowerLeg": (0.15, -0.7, 0.0),
-        "RightFoot": (0.15, -1.0, 0.0),
-    }
+def test_bake_detail_normal_valid_and_timed():
+    verts, nrm, cols, uvs = _synthetic_mesh()
+    s = time.perf_counter()
+    data = t.bake_detail_normal(verts, nrm, uvs, 512)
+    dt = time.perf_counter() - s
+    assert _png_header_ok(data)
+    assert dt < 1.0, f"detail normal bake too slow: {dt*1000:.0f} ms"
 
 
-def test_build_gltf_with_texture(tmp_path):
-    points = _synthetic_points()
-    gltf, binary = build_gltf_with_mesh(
-        points, y_up=True, global_scale=1.0, thickness_ratio=0.08,
-        source_image_path=None,
-    )
-    names = [a.get("name", "") for a in gltf.get("accessors", [])]
-    assert any(a.get("type") == "VEC3" for a in gltf.get("accessors", []))
-    accessors = gltf["accessors"]
-    assert accessors[0]["type"] == "VEC3"
+def test_bake_normal_map_vectorized():
+    verts, nrm, cols, uvs = _synthetic_mesh()
+    data = t.bake_normal_map(verts, nrm, uvs, 256)
+    assert _png_header_ok(data)
 
 
-def test_compute_vertex_colors_with_normals_backface():
-    positions = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0]
-    normals = [0.0, 0.0, -1.0, 0.0, 0.0, 1.0]
-    colors = compute_vertex_colors(
-        positions, source_image_path=None,
-        normals=normals, default_color=(0.7, 0.3, 0.1),
-    )
-    assert len(colors) == 6
-    assert colors[:3] == [0.7, 0.3, 0.1]
-    assert colors[3:] == [0.7, 0.3, 0.1]
+def test_bake_orm_vectorized():
+    verts, nrm, cols, uvs = _synthetic_mesh()
+    data = t.bake_orm_map(verts, uvs, 256)
+    assert _png_header_ok(data)
 
 
-def test_compute_vertex_colors_backface_masked(tmp_path):
-    from PIL import Image
-    img_path = tmp_path / "test_back.png"
-    img = Image.new("RGB", (4, 4), (200, 100, 50))
-    img.save(str(img_path))
-
-    positions = [0.0, 0.0, 0.0]
-    normals = [0.0, 0.0, 1.0]
-    colors = compute_vertex_colors(
-        positions, source_image_path=str(img_path),
-        normals=normals,
-    )
-    assert len(colors) == 3
-    r, g, b = colors
-    assert 0.0 <= r <= 1.0
-    assert 0.0 <= g <= 1.0
-    assert 0.0 <= b <= 1.0
+def test_generate_procedural_textures_returns_albedo_normal():
+    verts, nrm, cols, uvs = _synthetic_mesh()
+    tex = t.generate_procedural_textures(verts, nrm, cols, size=256)
+    kinds = {d["kind"] for d in tex}
+    assert "albedo" in kinds
+    assert "normal" in kinds
+    for d in tex:
+        assert _png_header_ok(d["data"])
 
 
-def test_synthesize_back_color_from_dna():
-    img_data = (4, 4, [100] * (4 * 4 * 3))
-    palette = _synthesize_back_palette(img_data, character_dna={"skin_color": "#ff8800"})
-    color = palette["default"]
-    assert len(color) == 3
-    assert abs(color[0] - 1.0) < 0.01
-    assert abs(color[1] - 0.53) < 0.02
-    assert abs(color[2] - 0.0) < 0.01
+def test_empty_mesh_returns_empty():
+    assert t.bake_albedo([], [], [], 64) == b""
 
 
-def test_synthesize_back_color_fallback():
-    img_data = (2, 2, [255, 0, 0, 0, 255, 0, 0, 0, 255, 128, 128, 128])
-    palette = _synthesize_back_palette(img_data)
-    color = palette["default"]
-    assert len(color) == 3
-    assert 0.0 <= color[0] <= 1.0
-    assert 0.0 <= color[1] <= 1.0
-    assert 0.0 <= color[2] <= 1.0
+def test_dilate_atlas_bleeds_into_gutter():
+    # Two colored islands separated by empty (unwritten) texels. Dilation must
+    # push island color into the border gutter so bilinear sampling across a UV
+    # island edge never grabs the (gray) background -> no seam line.
+    size = 64
+    buf = np.full((size, size, 3), 179.0)  # default gray
+    written = np.zeros((size, size), dtype=bool)
+    buf[10:20, 10:20] = [200, 150, 120]
+    written[10:20, 10:20] = True
+    before = int((~written).sum())
+    db, dm = t._dilate_atlas(buf, written, passes=6)
+    after = int((~dm).sum())
+    assert after < before, "dilation did not grow the written mask"
+    # A texel one step outside the island now carries island color, not gray.
+    assert np.allclose(db[15, 21], [200, 150, 120])
 
 
-def test_hex_to_rgb():
-    assert _hex_to_rgb("#ff0000") == [1.0, 0.0, 0.0]
-    assert _hex_to_rgb("#00ff00") == [0.0, 1.0, 0.0]
-    assert _hex_to_rgb("#0000ff") == [0.0, 0.0, 1.0]
-    assert _hex_to_rgb("#ffffff") == [1.0, 1.0, 1.0]
+def test_dilate_atlas_noop_when_full():
+    buf = np.ones((8, 8, 3))
+    written = np.ones((8, 8), dtype=bool)
+    db, dm = t._dilate_atlas(buf, written, passes=4)
+    assert np.array_equal(db, buf) and dm.all()
+    assert t.bake_detail_normal([], [], [], 64) == b""
 
 
-def test_hex_to_rgb_invalid():
-    assert _hex_to_rgb("abc") == [0.5, 0.5, 0.5]
+def test_dilate_atlas_reaches_wide_gutter():
+    # A thin "inner-leg" style island with an empty gutter on one side must be
+    # fully filled when the dilation pass count covers the gutter. The live/export
+    # path now uses passes=max(8, size//64) -> 16 at 1024, which must bridge a
+    # realistic packed-island gutter (margin 0.02 -> a few texels, well under 16).
+    size = 128
+    buf = np.full((size, size, 3), 179.0)  # default gray gutter
+    written = np.zeros((size, size), dtype=bool)
+    buf[40:50, 10:20] = [200, 150, 120]
+    written[40:50, 10:20] = True
+    # Gutter of ~12 texels (cols 20..31) before the far wall -> covered by 16 passes.
+    db, dm = t._dilate_atlas(buf, written, passes=16)
+    assert dm[40:50, 20:32].all(), "realistic gutter not filled at 16 passes"
+    assert not np.allclose(db[45, 31], [179, 179, 179]), "gutter still gray"
 
 
-def test_average_image_color():
-    pixels = [255, 0, 0, 0, 255, 0, 0, 0, 255]
-    img_data = (1, 3, pixels)
-    avg = _average_image_color(img_data)
-    assert len(avg) == 3
-    assert abs(avg[0] - 85/255) < 0.01
-    assert abs(avg[1] - 85/255) < 0.01
-    assert abs(avg[2] - 85/255) < 0.01
-
-
-def test_generate_texture_map_no_source():
-    result = generate_texture_map([0.0, 0.0, 0.0], source_image_path=None)
-    assert result is None
-
-
-def test_generate_texture_map_with_source(tmp_path):
-    from PIL import Image
-    img_path = tmp_path / "tex_src.png"
-    img = Image.new("RGB", (8, 8), (100, 150, 200))
-    img.save(str(img_path))
-
-    result = generate_texture_map(
-        [0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-        source_image_path=str(img_path),
-        resolution=16,
-    )
-    assert result is not None
-    assert isinstance(result, bytes)
-
-
-def test_build_gltf_with_texture_includes_color_accessor(tmp_path):
-    img_path = tmp_path / "tex.png"
-    try:
-        from PIL import Image
-    except ImportError:
-        return
-    img = Image.new("RGB", (8, 8), (100, 150, 200))
-    img.save(str(img_path))
-
-    points = _synthetic_points()
-    gltf, binary = build_gltf_with_mesh(
-        points, y_up=True, global_scale=1.0, thickness_ratio=0.08,
-        source_image_path=str(img_path),
-    )
-    accessors = gltf["accessors"]
-    vec3_count = sum(1 for a in accessors if a["type"] == "VEC3")
-    assert vec3_count >= 2
-    assert gltf["meshes"][0]["primitives"][0]["attributes"].get("COLOR_0") is not None
+def test_dilate_atlas_fills_full_mask_eventually():
+    size = 64
+    buf = np.full((size, size, 3), 179.0)
+    written = np.zeros((size, size), dtype=bool)
+    buf[32, 32] = [200, 150, 120]
+    written[32, 32] = True
+    db, dm = t._dilate_atlas(buf, written, passes=64)
+    assert dm.all()

@@ -43,5 +43,5 @@ def test_obj_triangle_indices():
     export_obj_file(mesh["vertices"], mesh["normals"], mesh["indices"], out)
     with open(out) as f:
         content = f.read()
-    assert "f 1//1 2//2 3//3" in content
+    assert "f 1//1 3//3 2//2" in content
     os.remove(out)

@@ -7,6 +7,39 @@ MECANIM_BONES = [
     "RightUpperLeg", "RightLowerLeg", "RightFoot",
 ]
 
+# Internal bone IDs are kept stable across the codebase (LeftUpperArm etc.) but
+# exported glTF/Unity node names must follow Unity's Humanoid convention so the
+# rig auto-maps with no manual avatar configuration. This maps internal -> Unity.
+UNITY_BONE_NAMES: dict[str, str] = {
+    "LeftUpperArm": "LeftArm",
+    "LeftLowerArm": "LeftForeArm",
+    "RightUpperArm": "RightArm",
+    "RightLowerArm": "RightForeArm",
+    # Legs already match Unity's convention (LeftUpperLeg/LeftLowerLeg/LeftFoot).
+}
+
+
+def unity_bone_name(internal_name: str) -> str:
+    """Translate an internal bone id to its Unity Humanoid node name."""
+    return UNITY_BONE_NAMES.get(internal_name, internal_name)
+
+
+# Inverse of UNITY_BONE_NAMES, used to recover the internal bone id from an
+# exported Unity node name when rebuilding lookup tables.
+INTERNAL_FROM_UNITY: dict[str, str] = {v: k for k, v in UNITY_BONE_NAMES.items()}
+
+
+# Canonical Unity Humanoid bone set used for compliance checks on exported glTF.
+# This is the 15 *required* Mecanim bones (Unity treats UpperChest/Toes as optional
+# and auto-derives them, so we don't fail compliance for lacking them).
+UNITY_HUMANOID_BONES = [
+    "Hips", "Spine", "Chest", "Neck", "Head",
+    "LeftShoulder", "LeftArm", "LeftForeArm", "LeftHand",
+    "RightShoulder", "RightArm", "RightForeArm", "RightHand",
+    "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+    "RightUpperLeg", "RightLowerLeg", "RightFoot",
+]
+
 TWIST_BONES = [
     "LeftUpperArmTwist", "RightUpperArmTwist",
     "LeftUpperLegTwist", "RightUpperLegTwist",

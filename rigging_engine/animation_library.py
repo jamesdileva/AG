@@ -2,7 +2,7 @@ from __future__ import annotations
 import math
 from typing import Any, Callable
 
-from .animation import REST_POSE_BONES, PARENT_MAP
+from .animation import REST_POSE_BONES, PARENT_MAP, compute_bone_lengths_map
 
 BONE_MIRROR: dict[str, str] = {
     "LeftShoulder": "RightShoulder",
@@ -95,9 +95,9 @@ def build_idle_clip(
     for t in range(num_frames + 1):
         phase = 2.0 * math.pi * t / float(num_frames)
         frame = dict(rest_pose)
-        spine_breathe = 0.008 * math.sin(phase)
-        chest_breathe = 0.006 * math.sin(phase + 0.3)
-        sway = 0.003 * math.sin(2.0 * phase)
+        spine_breathe = 0.001 * math.sin(phase)
+        chest_breathe = 0.001 * math.sin(phase + 0.3)
+        sway = 0.0 * math.sin(2.0 * phase)
 
         for name in REST_POSE_BONES:
             if name not in frame:
@@ -214,26 +214,84 @@ def build_walk_clip(
     fps: float = 30.0,
 ) -> AnimationClip:
     clip: AnimationClip = []
+    bl = compute_bone_lengths_map(rest_pose)
+    hip_rest = rest_pose.get("Hips", (0.0, 0.0, 0.0))
+
     for t in range(num_frames + 1):
         phase = 2.0 * math.pi * t / float(num_frames)
         frame = dict(rest_pose)
-        body_sway = 0.006 * math.sin(phase)
-        for name, amp in (("Spine", 0.5), ("Chest", 0.4), ("Neck", 0.2), ("Head", 0.15)):
+
+        h_bob = 0.003 * math.sin(2.0 * phase)
+        h_sway = 0.006 * math.sin(phase)
+        frame["Hips"] = (hip_rest[0], hip_rest[1] + h_bob, hip_rest[2] + h_sway * 0.3)
+        hip_pos = frame["Hips"]
+
+        for name, amp in (("Spine", 0.4), ("Chest", 0.3), ("Neck", 0.15), ("Head", 0.1)):
             if name in frame:
                 rx, ry, rz = rest_pose[name]
-                frame[name] = (rx, ry, rz + body_sway * amp)
-        step_z = 0.025 * math.sin(phase)
+                frame[name] = (rx, ry + h_bob * amp, rz + h_sway * amp * 0.5)
+
+        for prefix in ("Left", "Right"):
+            leg_phase = phase + (0.0 if prefix == "Left" else math.pi)
+            swing_z = 0.020 * math.sin(leg_phase)
+            lift_y = 0.010 * max(0.0, math.sin(leg_phase))
+
+            for bn, mult in ((f"{prefix}UpperLeg", 1.0), (f"{prefix}LowerLeg", 0.5), (f"{prefix}Foot", 0.5)):
+                if bn in frame:
+                    rx, ry, rz = rest_pose[bn]
+                    frame[bn] = (rx, ry + lift_y * mult, rz + swing_z * mult)
+
         for prefix, sign in (("Left", 1), ("Right", -1)):
-            step = step_z * sign
-            for bn in (f"{prefix}UpperLeg", f"{prefix}LowerLeg", f"{prefix}Foot"):
-                if bn in frame:
-                    rx, ry, rz = rest_pose[bn]
-                    frame[bn] = (rx, ry, rz + step)
-            arm_swing = -step * 1.5
-            for bn in (f"{prefix}Shoulder", f"{prefix}UpperArm", f"{prefix}LowerArm", f"{prefix}Hand"):
-                if bn in frame:
-                    rx, ry, rz = rest_pose[bn]
-                    frame[bn] = (rx, ry, rz + arm_swing)
+            arm_phase = phase + (math.pi if prefix == "Left" else 0.0)
+            sh = f"{prefix}Shoulder"
+            ua = f"{prefix}UpperArm"
+            la = f"{prefix}LowerArm"
+            ha = f"{prefix}Hand"
+
+            ua_len = bl.get(ua, 0.25)
+            la_len = bl.get(la, 0.25)
+
+            swing_angle = 0.08 * math.sin(arm_phase)
+
+            dz = math.sin(swing_angle) * 0.5
+            norm = math.sqrt(1.0 + dz * dz)
+            dy = -1.0 / norm
+            dz /= norm
+
+            frame[ua] = (
+                frame[sh][0] + 0.0 * ua_len,
+                frame[sh][1] + dy * ua_len,
+                frame[sh][2] + dz * ua_len,
+            )
+
+            dz2 = math.sin(swing_angle) * 0.8
+            norm2 = math.sqrt(1.0 + dz2 * dz2)
+            dy2 = -1.0 / norm2
+            dz2 /= norm2
+
+            # Add slight lateral offset to lower arm so bone direction ≠ upper arm direction
+            # UpperArm direction is purely vertical+swing, lower arm adds an elbow bend
+            elbow_x = -sign * 0.015 * la_len
+
+            frame[la] = (
+                frame[ua][0] + elbow_x,
+                frame[ua][1] + dy2 * la_len,
+                frame[ua][2] + dz2 * la_len,
+            )
+
+            if ha in frame:
+                ha_len = bl.get(ha, 0.05)
+                if ha_len < 1e-8:
+                    ha_len = 0.05
+                # Hand uses a different ratio (smaller lateral component) so direction differs from
+                # both UpperArm (which has 0 lateral) and LowerArm (which has stronger lateral)
+                hand_x = -sign * 0.005 * ha_len
+                frame[ha] = (
+                    frame[la][0] + hand_x,
+                    frame[la][1] + dy2 * ha_len,
+                    frame[la][2] + dz2 * ha_len,
+                )
+
         clip.append(frame)
     return clip
 

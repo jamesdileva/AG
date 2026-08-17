@@ -9,7 +9,7 @@ from rigging_engine.gltf_exporter import (
     BONE_HIERARCHY,
     MECANIM_REQUIRED_15,
 )
-from rigging_engine.config import MECANIM_BONES
+from rigging_engine.config import MECANIM_BONES, UNITY_BONE_NAMES, UNITY_HUMANOID_BONES
 
 
 @pytest.fixture
@@ -63,8 +63,10 @@ class TestBuildGLTF:
     def test_all_bones_present(self, sample_skeleton):
         gltf = build_gltf(sample_skeleton)
         node_names = {n["name"] for n in gltf["nodes"]}
+        # Every internal Mecanim bone must appear under its Unity name.
         for bone in MECANIM_BONES:
-            assert bone in node_names, f"Missing node: {bone}"
+            u = UNITY_BONE_NAMES.get(bone, bone)
+            assert u in node_names, f"Missing node: {bone} -> {u}"
 
     def test_hierarchy_correct(self, sample_skeleton):
         gltf = build_gltf(sample_skeleton)
@@ -170,5 +172,55 @@ class TestExportGLTFFile:
         names = {n["name"] for n in data["nodes"]}
         assert "LeftUpperArmTwist" in names
         assert "RightUpperLegTwist" in names
-        assert names.issuperset(set(MECANIM_BONES))
+        # Exported node names follow Unity Humanoid convention (canonical).
+        assert names.issuperset({
+            "LeftArm", "LeftForeArm", "RightArm", "RightForeArm",
+            "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+            "RightUpperLeg", "RightLowerLeg", "RightFoot",
+            "Hips", "Spine", "Chest", "Neck", "Head",
+        })
+        # Internal ids must NOT leak into exported names.
+        assert "LeftUpperArm" not in names
+        assert "LeftLowerArm" not in names
         assert len(names) == 23
+
+
+class TestUnityBoneNaming:
+    """Exported glTF node names must follow Unity Humanoid convention so the
+    rig auto-maps with zero manual avatar configuration in Unity."""
+
+    def test_arm_bones_use_unity_names(self, sample_skeleton):
+        gltf = build_gltf(sample_skeleton)
+        names = {n["name"] for n in gltf["nodes"]}
+        assert "LeftArm" in names and "LeftForeArm" in names
+        assert "RightArm" in names and "RightForeArm" in names
+        assert "LeftUpperArm" not in names and "LeftLowerArm" not in names
+
+    def test_leg_bones_already_canonical(self, sample_skeleton):
+        gltf = build_gltf(sample_skeleton)
+        names = {n["name"] for n in gltf["nodes"]}
+        assert "LeftUpperLeg" in names and "LeftLowerLeg" in names
+        assert "LeftFoot" in names
+
+    def test_internal_to_unity_mapping_injective(self):
+        # No two internal bones map to the same Unity name.
+        assert len(set(UNITY_BONE_NAMES.values())) == len(UNITY_BONE_NAMES)
+
+    def test_all_required_bones_present_and_mecanim_compliant(self, sample_skeleton):
+        gltf = build_gltf(sample_skeleton)
+        result = validate_mecanim_compliance(gltf)
+        assert result["compliant"] is True
+        for b in UNITY_HUMANOID_BONES:
+            assert b in {n["name"] for n in gltf["nodes"]}
+
+    def test_node_indices_keyed_by_internal_name(self, sample_skeleton):
+        # Ensure downstream skinning lookups still use internal ids even though
+        # the displayed node name is the Unity name.
+        from rigging_engine.gltf_exporter import build_gltf_with_mesh
+        sk = dict(sample_skeleton)
+        for b, _ in BONE_HIERARCHY:
+            sk.setdefault(b, (0.0, 0.0, 0.0))
+        gltf, _ = build_gltf_with_mesh(sk, thickness_ratio=0.08)
+        assert len(gltf["nodes"]) > 0
+        assert len(gltf.get("skins", [])) >= 1
+

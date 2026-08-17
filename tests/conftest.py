@@ -1,2 +1,2 @@
 import sys
-sys.path.insert(0, r"C:\Users\j\AG")
+sys.path.insert(0, r"C:\Users\j\projects\AG")

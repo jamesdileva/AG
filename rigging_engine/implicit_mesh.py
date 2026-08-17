@@ -306,8 +306,13 @@ def _bone_segments(
     skeleton: dict[str, tuple[float, float, float]],
     base_radius: float = 0.12,
     min_radius: float = 0.06,
+    radii: dict[str, float] | None = None,
 ) -> list[tuple[np.ndarray, np.ndarray, float]]:
+    """Build capsule segments parent->child. If `radii` is provided it maps a
+    child bone id to an explicit radius (from mesh_builder.radii_for), otherwise
+    the length-based heuristic is used."""
     segments: list[tuple[np.ndarray, np.ndarray, float]] = []
+    radii = radii or {}
     for child, parent in BONE_HIERARCHY:
         if parent is None:
             continue
@@ -318,7 +323,7 @@ def _bone_segments(
         length = np.linalg.norm(b - a)
         if length < 1e-8:
             continue
-        radius = max(length * 0.3, min_radius)
+        radius = radii.get(child, max(length * 0.3, min_radius))
         segments.append((a, b, radius))
     return segments
 
@@ -345,8 +350,12 @@ def eval_sdf(
     point: np.ndarray,
     segments: list[tuple[np.ndarray, np.ndarray, float]],
     smooth_k: float = 8.0,
+    joints: list[tuple[np.ndarray, float]] | None = None,
 ) -> float:
     vals = [_bone_point_sdf(point, a, b, r) for a, b, r in segments]
+    if joints:
+        for c, r in joints:
+            vals.append(float(np.linalg.norm(point - c)) - r)
     min_val = min(vals)
     if min_val > 0:
         return min_val
@@ -376,7 +385,7 @@ def _marching_cubes(
     verts: list[np.ndarray] = []
     faces: list[tuple[int, int, int]] = []
 
-    edge_verts: dict[tuple[int, int, int, int], int] = {}
+    edge_verts: dict[tuple[tuple[int, int, int], tuple[int, int, int]], int] = {}
 
     for iz in range(n - 1):
         for iy in range(n - 1):
@@ -394,7 +403,7 @@ def _marching_cubes(
                 vals = [grid[cz][cy][cx] for cx, cy, cz in corners]
                 cube_code = 0
                 for ci in range(8):
-                    if vals[ci] > 0:
+                    if vals[ci] < 0:
                         cube_code |= 1 << ci
 
                 if cube_code == 0 or cube_code == 255:
@@ -410,10 +419,12 @@ def _marching_cubes(
                     for edge_idx_offset in range(3):
                         edge_idx = tri_indices[ei + edge_idx_offset]
                         e0, e1 = EDGE_CONNECTIONS[edge_idx]
-                        key = (ix, iy, iz, edge_idx)
+                        c0 = corners[e0]
+                        c1 = corners[e1]
+                        key = tuple(sorted((c0, c1)))
                         if key not in edge_verts:
-                            p0 = np.array([xs[corners[e0][0]], ys[corners[e0][1]], zs[corners[e0][2]]])
-                            p1 = np.array([xs[corners[e1][0]], ys[corners[e1][1]], zs[corners[e1][2]]])
+                            p0 = np.array([xs[c0[0]], ys[c0[1]], zs[c0[2]]])
+                            p1 = np.array([xs[c1[0]], ys[c1[1]], zs[c1[2]]])
                             v0 = vals[e0]
                             v1 = vals[e1]
                             if abs(v1 - v0) < 1e-12:
@@ -464,15 +475,25 @@ def _auto_skin_simple(
     verts: np.ndarray,
     skeleton: dict[str, tuple[float, float, float]],
 ) -> tuple[list[int], list[float]]:
-    bone_names = [b for b, _ in BONE_HIERARCHY if b in skeleton]
-    bone_positions = np.array([skeleton[b] for b in bone_names])
+    # Use the FULL BONE_HIERARCHY order (not just bones present in `skeleton`)
+    # so joint indices align with the viewer's skin joint list, which is also
+    # built by iterating BONE_HIERARCHY. Bones absent from `skeleton` get a far
+    # sentinel position so they are never chosen as a nearest bone.
+    bone_names = [b for b, _ in BONE_HIERARCHY]
+    positions: list[list[float]] = []
+    for b in bone_names:
+        if b in skeleton:
+            positions.append(list(skeleton[b]))
+        else:
+            positions.append([1e6, 1e6, 1e6])
+    bone_positions = np.array(positions, dtype=float)
     tree = cKDTree(bone_positions)
 
     joints: list[int] = []
     weights: list[float] = []
 
     for vi in range(verts.shape[0]):
-        dists, idxs = tree.query(verts[vi], k=3)
+        dists, idxs = tree.query(verts[vi], k=4)
         total_w = 0.0
         local_j = []
         local_w = []
@@ -646,19 +667,30 @@ def build_implicit_mesh(
     radius_ratio: float = 0.12,
     smooth_k: float = 8.0,
     target_tris: int = 5000,
+    radii: dict[str, float] | None = None,
 ) -> dict[str, Any] | None:
     base_radius = radius_ratio
-    segments = _bone_segments(skeleton, base_radius=base_radius)
+    segments = _bone_segments(skeleton, base_radius=base_radius, radii=radii)
     if not segments:
         return None
 
     all_pos = np.array(list(skeleton.values()), dtype=float)
-    margin = base_radius * 2.0
+    margin = max(base_radius * 2.0, max((r for _, _, r in segments), default=0.0) * 2.0)
     bounds_min = all_pos.min(axis=0) - margin
     bounds_max = all_pos.max(axis=0) + margin
 
+    # Joint spheres: close the open ends of terminal capsules and round the
+    # joints so the union forms a single watertight blob.
+    joint_radii: dict[tuple[float, float, float], float] = {}
+    for a, b, r in segments:
+        ka = (float(a[0]), float(a[1]), float(a[2]))
+        kb = (float(b[0]), float(b[1]), float(b[2]))
+        joint_radii[ka] = max(joint_radii.get(ka, 0.0), r)
+        joint_radii[kb] = max(joint_radii.get(kb, 0.0), r)
+    joints = [(np.array(c, dtype=float), r) for c, r in joint_radii.items()]
+
     def sdf_func(p: np.ndarray) -> float:
-        return eval_sdf(p, segments, smooth_k)
+        return eval_sdf(p, segments, smooth_k, joints=joints)
 
     verts, faces = _marching_cubes(sdf_func, bounds_min, bounds_max, grid_resolution)
 

@@ -1,4 +1,5 @@
 from __future__ import annotations
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -113,4 +114,80 @@ def make_default_face_shapes(base_vertex_count: int) -> BlendshapeRig:
     for name in STANDARD_FACE_SHAPES:
         rig.blendshapes.append(Blendshape(name=name, vertex_deltas=zero_deltas.copy()))
     rig.metadata["type"] = "default_face_shapes"
+    return rig
+
+
+def populate_face_blendshapes(
+    rig: BlendshapeRig,
+    face_positions: list[float],
+) -> BlendshapeRig:
+    """Fill in heuristically-computed deltas for JawOpen, Blink_L, Blink_R.
+
+    Uses vertex-position heuristics on the merged face mesh to determine
+    which vertices belong to which region, then assigns displacement deltas.
+    All other shapes remain at zero.
+    """
+    nv = len(face_positions) // 3
+    if nv < 10:
+        return rig
+    pos = np.array(face_positions, dtype=np.float32).reshape(-1, 3)
+    centroid = pos.mean(axis=0)
+
+    # Heuristic regions based on relative position to centroid
+    # Face is roughly: +Y = upper, -Y = lower, +Z = front, ±X = sides
+    for bs in rig.blendshapes:
+        if bs.name == "JawOpen":
+            deltas = np.zeros_like(pos)
+            for vi in range(nv):
+                v = pos[vi]
+                # Lower face (y < centroid) — translate down and slightly back
+                dy = centroid[1] - v[1]
+                if dy > 0:
+                    strength = min(dy / 0.05, 1.0)
+                    deltas[vi] = [0.0, -strength * 0.015, strength * 0.005]
+            bs.vertex_deltas = deltas
+
+        elif bs.name == "Blink_L":
+            deltas = np.zeros_like(pos)
+            for vi in range(nv):
+                v = pos[vi]
+                # Left eye region: x < centroid_x, z > centroid_z (front), upper face
+                rx = v[0] - centroid[0]
+                rz = v[2] - centroid[2]
+                ry = v[1] - centroid[1]
+                if rx < -0.01 and rz > 0 and ry > -0.02:
+                    # Distance from approximate eye center
+                    ec_x = centroid[0] - 0.03
+                    ec_y = centroid[1] + 0.01
+                    ec_z = centroid[2] + 0.015
+                    dx = v[0] - ec_x
+                    dy = v[1] - ec_y
+                    dz = v[2] - ec_z
+                    dist = math.sqrt(dx*dx + dy*dy + dz*dz)
+                    if dist < 0.025:
+                        # Scale toward eye center on Y (close lid)
+                        t = max(0.0, 1.0 - dist / 0.025)
+                        deltas[vi] = [0.0, -(v[1] - ec_y) * t * 0.8, 0.0]
+            bs.vertex_deltas = deltas
+
+        elif bs.name == "Blink_R":
+            deltas = np.zeros_like(pos)
+            for vi in range(nv):
+                v = pos[vi]
+                rx = v[0] - centroid[0]
+                rz = v[2] - centroid[2]
+                ry = v[1] - centroid[1]
+                if rx > 0.01 and rz > 0 and ry > -0.02:
+                    ec_x = centroid[0] + 0.03
+                    ec_y = centroid[1] + 0.01
+                    ec_z = centroid[2] + 0.015
+                    dx = v[0] - ec_x
+                    dy = v[1] - ec_y
+                    dz = v[2] - ec_z
+                    dist = math.sqrt(dx*dx + dy*dy + dz*dz)
+                    if dist < 0.025:
+                        t = max(0.0, 1.0 - dist / 0.025)
+                        deltas[vi] = [0.0, -(v[1] - ec_y) * t * 0.8, 0.0]
+            bs.vertex_deltas = deltas
+
     return rig

@@ -133,6 +133,37 @@ def _build_skeleton_json() -> str:
     return "[" + ",".join(entries) + "]"
 
 
+def _clip_animations_yaml(clip_names: list[str]) -> str:
+    """Build YAML entries for clipAnimations with per-clip loop settings.
+
+    Idle: loop with orientation blending.
+    Walk/Run: loop with position XZ + orientation blending.
+    Other: no loop.
+    """
+    lines: list[str] = []
+    for name in clip_names:
+        loop = "1" if name.lower() in ("idle", "walk", "run", "loop", "cycle") else "0"
+        loop_blend_orient = "1" if loop == "1" else "0"
+        loop_blend_pos_y = "1" if name.lower() == "idle" else "0"
+        loop_blend_pos_xz = "1" if name.lower() in ("walk", "run") else "0"
+        lines.append(f"""  - serializedVersion: 3
+    name: {name}
+    loopTime: {loop}
+    loopBlend: {loop_blend_orient}
+    cycleOffset: 0
+    loopBlendOrientation: {loop_blend_orient}
+    loopBlendPositionY: {loop_blend_pos_y}
+    loopBlendPositionXZ: {loop_blend_pos_xz}
+    keepOriginalOrientation: 0
+    keepOriginalPositionY: 1
+    keepOriginalPositionXZ: 1
+    heightFromFeet: 0
+    mirror: 0
+    maskType: 0
+""")
+    return "\n".join(lines)
+
+
 def write_meta_file(asset_path: str | Path, clip_names: list[str] | None = None) -> str:
     asset_path = str(asset_path)
     meta_path = asset_path + ".meta"
@@ -144,7 +175,9 @@ def write_meta_file(asset_path: str | Path, clip_names: list[str] | None = None)
     human_bones_json = _build_human_bones_json()
     skeleton_json = _build_skeleton_json()
     internal_id_table = _internal_id_table_yaml(clip_names)
+    clip_anims = _clip_animations_yaml(clip_names)
     content = UNITY_GLB_META_TEMPLATE.format(guid=guid, internal_id_table=internal_id_table, human_bones_json=human_bones_json, skeleton_json=skeleton_json)
+    content = content.replace("clipAnimations: []", f"clipAnimations:\n{clip_anims}")
     with open(meta_path, "w") as f:
         f.write(content)
     return meta_path
@@ -171,6 +204,43 @@ def write_controller_meta_file(controller_path: str | Path, guid: str | None = N
     if guid is None:
         guid = _generate_guid()
     content = CONTROLLER_META_TEMPLATE.format(guid=guid)
+    with open(meta_path, "w") as f:
+        f.write(content)
+    return meta_path
+
+
+TEXTURE_META_TEMPLATE = """fileFormatVersion: 2
+guid: {guid}
+TextureImporter:
+  serializedVersion: 11
+  externalObjects: {{}}
+  spriteMode: 0
+  sRGBTexture: {srgb}
+  alphaUsage: 1
+  alphaIsTransparency: 0
+  textureType: 1
+  singleChannelComponent: 0
+  flipbookRows: 1
+  flipbookColumns: 1
+  filterMode: 1
+  generateCubemap: 0
+  convolutionFilter: 0
+  fixupEdgeSeams: 0
+  paddingColor: 0
+  userData:
+  assetBundleName:
+  assetBundleVariant:
+"""
+
+
+def write_texture_meta_file(texture_path: str | Path, srgb: bool = True, guid: str | None = None) -> str:
+    texture_path = str(texture_path)
+    meta_path = texture_path + ".meta"
+    if os.path.exists(meta_path):
+        return meta_path
+    if guid is None:
+        guid = _generate_guid()
+    content = TEXTURE_META_TEMPLATE.format(guid=guid, srgb=("1" if srgb else "0"))
     with open(meta_path, "w") as f:
         f.write(content)
     return meta_path

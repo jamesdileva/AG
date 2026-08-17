@@ -9,12 +9,12 @@ def test_gui_module_imports():
 def test_gui_has_required_attributes():
     from rigging_engine.gui import App
     app = App.__new__(App)
-    assert hasattr(app, "_export")
+    assert hasattr(app, "_export_char")
+    assert hasattr(app, "_export_procedural")
+    assert hasattr(app, "_export_weapon")
     assert hasattr(app, "_browse_rest")
     assert hasattr(app, "_browse_output")
     assert hasattr(app, "_view_last")
-    assert hasattr(app, "_browse_dna")
-    assert hasattr(app, "_browse_texture")
     assert hasattr(app, "_kill_viewer")
 
 

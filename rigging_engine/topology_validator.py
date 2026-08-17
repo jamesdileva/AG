@@ -124,15 +124,15 @@ def validate_symmetry(
                 "left": l_name,
                 "right": r_name,
                 "y_error": abs(ly - ry),
-                "z_error": abs(lz - rz),
+                "z_error": abs(lz + rz),
                 "mirror_error": mirror_err,
             })
-            if mirror_err > epsilon or abs(ly - ry) > epsilon or abs(lz - rz) > epsilon:
+            if mirror_err > epsilon or abs(ly - ry) > epsilon or abs(lz + rz) > epsilon:
                 if report["status"] == "PASSED":
                     report["status"] = "WARNING"
                 report["errors"].append(
                     f"Mirror mismatch: {l_name} ↔ {r_name}: "
-                    f"dy={abs(ly - ry):.4f} dz={abs(lz - rz):.4f} mx={mirror_err:.4f}"
+                    f"dy={abs(ly - ry):.4f} dz={abs(lz + rz):.4f} mx={mirror_err:.4f}"
                 )
         else:
             report["unpaired_left"].append(l_name)

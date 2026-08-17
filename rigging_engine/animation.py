@@ -248,6 +248,10 @@ def _build_animated_gltf_data(
     lrm_mesh_data: dict[str, Any] | None = None,
     character_dna: dict | None = None,
     use_heat_skinning: bool = False,
+    subdivide: int = 0,
+    uvs: list[float] | None = None,
+    procedural_textures: list[dict[str, Any]] | None = None,
+    root_motion: bool = False,
 ) -> tuple[dict[str, Any], bytes]:
     if not action_frames:
         raise ValueError("action_frames must contain at least one frame")
@@ -263,6 +267,9 @@ def _build_animated_gltf_data(
             lrm_mesh_data=lrm_mesh_data,
             character_dna=character_dna,
             use_heat_skinning=use_heat_skinning,
+            subdivide=subdivide,
+            uvs=uvs,
+            procedural_textures=procedural_textures,
         )
         mesh_size = len(mesh_binary)
     else:
@@ -380,6 +387,51 @@ def _build_animated_gltf_data(
             "output": anim_acc_base + si + 1,
         })
 
+    # Root motion: Hips translation channel (relative to first frame).
+    if root_motion and "Hips" in node_indices and len(processed_frames) >= 2:
+        root_node = node_indices["Hips"]
+        root_rest = rest_skeleton.get("Hips", (0.0, 0.0, 0.0))
+        root_first = processed_frames[0].get("Hips", root_rest)
+        hip_trans: list[float] = []
+        for frame in processed_frames:
+            hp = frame.get("Hips", root_rest)
+            hip_trans.extend([
+                (hp[0] - root_first[0]) * global_scale,
+                (hp[1] - root_first[1]) * global_scale,
+                (hp[2] - root_first[2]) * global_scale,
+            ])
+        # Pack translation data into byte buffer
+        trans_offset = len(byte_buffer)
+        for v in hip_trans:
+            byte_buffer += struct.pack("<f", v)
+        trans_bytes = len(hip_trans) * 4
+        pad2 = (4 - trans_bytes % 4) % 4
+        byte_buffer += b"\x00" * pad2
+        total_data_bytes += trans_bytes + pad2
+
+        trans_bv_idx = len(base_gltf.get("bufferViews", []))
+        base_gltf.setdefault("bufferViews", []).append(
+            {"buffer": 0, "byteOffset": mesh_size + trans_offset, "byteLength": trans_bytes},
+        )
+        trans_acc_idx = len(base_gltf.get("accessors", []))
+        base_gltf.setdefault("accessors", []).append({
+            "bufferView": trans_bv_idx,
+            "byteOffset": 0,
+            "componentType": 5126,
+            "count": num_frames,
+            "type": "VEC3",
+        })
+        trans_sampler_idx = len(anim["samplers"])
+        anim["channels"].append({
+            "sampler": trans_sampler_idx,
+            "target": {"node": root_node, "path": "translation"},
+        })
+        anim["samplers"].append({
+            "input": anim_acc_base,
+            "interpolation": "LINEAR",
+            "output": trans_acc_idx,
+        })
+
     combined_binary = mesh_binary + byte_buffer
     gltf = dict(base_gltf)
     gltf.setdefault("accessors", []).extend(accessors)
@@ -401,6 +453,7 @@ def build_animated_gltf(
     animation_name: str = "Action",
     build_mesh: bool = False,
     thickness_ratio: float = 0.08,
+    root_motion: bool = False,
 ) -> dict[str, Any]:
     import base64
     gltf, byte_buffer = _build_animated_gltf_data(
@@ -408,6 +461,7 @@ def build_animated_gltf(
         frame_steps=frame_steps, y_up=y_up,
         global_scale=global_scale, animation_name=animation_name,
         build_mesh=build_mesh, thickness_ratio=thickness_ratio,
+        root_motion=root_motion,
     )
     uri = base64.b64encode(byte_buffer).decode("ascii")
     gltf["buffers"][0]["uri"] = f"data:application/octet-stream;base64,{uri}"
@@ -432,6 +486,10 @@ def export_animated_gltf_file(
     lrm_mesh_data: dict[str, Any] | None = None,
     character_dna: dict | None = None,
     use_heat_skinning: bool = False,
+    subdivide: int = 0,
+    uvs: list[float] | None = None,
+    procedural_textures: list[dict[str, Any]] | None = None,
+    root_motion: bool = False,
 ) -> str:
     from .gltf_exporter import write_glb
     gltf, byte_buffer = _build_animated_gltf_data(
@@ -450,6 +508,10 @@ def export_animated_gltf_file(
         lrm_mesh_data=lrm_mesh_data,
         character_dna=character_dna,
         use_heat_skinning=use_heat_skinning,
+        subdivide=subdivide,
+        uvs=uvs,
+        procedural_textures=procedural_textures,
+        root_motion=root_motion,
     )
     if output_path.lower().endswith(".gltf"):
         output_path = output_path.rsplit(".", 1)[0] + ".glb"

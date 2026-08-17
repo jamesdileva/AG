@@ -5,7 +5,6 @@ from rigging_engine.lrm_bridge import (
     auto_skin_mesh,
     retarget_skeleton,
     load_mesh_from_glb,
-    TripoSRBackend,
     SF3DBackend,
     get_backend,
     list_backends,
@@ -97,14 +96,7 @@ def test_auto_skin_with_two_vertices():
 
 def test_list_backends():
     backends = list_backends()
-    assert "triposr" in backends
     assert "sf3d" in backends
-
-
-def test_triposr_backend_availability():
-    backend = TripoSRBackend()
-    assert backend.estimate_vram_mb() == 2048
-    assert backend.name == "triposr"
 
 
 def test_sf3d_backend():
@@ -155,26 +147,7 @@ def test_apply_dna_conditioning_extracts_keys():
 def test_get_available_backends_info():
     info = get_available_backends_info()
     names = [b["name"] for b in info]
-    assert "triposr" in names
     assert "sf3d" in names
     for b in info:
         assert "available" in b
         assert "vram_mb" in b
-
-
-def test_legacy_triposr_bridge_shim():
-    from rigging_engine.triposr_bridge import (
-        _distance_to_segment,
-        auto_skin_mesh as legacy_skin,
-        retarget_skeleton as legacy_retarget,
-        load_triposr_mesh,
-        build_triposr_mesh_data,
-    )
-    from rigging_engine.lrm_bridge import (
-        distance_to_segment as new_dist,
-        auto_skin_mesh as new_skin,
-        retarget_skeleton as new_retarget,
-    )
-    assert _distance_to_segment is new_dist
-    assert legacy_skin is new_skin
-    assert legacy_retarget is new_retarget

@@ -165,6 +165,9 @@ def make_material(
     base_color_texture_idx: int | None = None,
     normal_texture_idx: int | None = None,
     metallic_roughness_texture_idx: int | None = None,
+    emissive: float = 0.0,
+    emissive_color: list[float] | None = None,
+    emissive_texture_idx: int | None = None,
 ) -> dict[str, Any]:
     mat: dict[str, Any] = {
         "pbrMetallicRoughness": {
@@ -185,6 +188,11 @@ def make_material(
         mat["normalTexture"] = {"index": normal_texture_idx, "texCoord": 0}
     if metallic_roughness_texture_idx is not None:
         mat["pbrMetallicRoughness"]["metallicRoughnessTexture"] = {"index": metallic_roughness_texture_idx, "texCoord": 0}
+    if emissive and emissive > 0.0:
+        col = emissive_color if emissive_color else [1.0, 1.0, 1.0]
+        mat["emissiveFactor"] = [c * emissive for c in col]
+        if emissive_texture_idx is not None:
+            mat["emissiveTexture"] = {"index": emissive_texture_idx, "texCoord": 0}
     return mat
 
 

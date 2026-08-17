@@ -58,14 +58,18 @@ def build_accessory_meshes(
     accessories = character_dna.get("accessories", {})
     meshes: list[dict[str, Any]] = []
 
+    # Scale accessory mass with body thickness (body_type) so they stay
+    # proportionate to the remodeled body.
+    size_scale = thickness_ratio / 0.08
+
     if accessories.get("backpack") and "Chest" in rest_skeleton and "Chest" in node_indices:
         pos = rest_skeleton["Chest"]
         joint_idx = node_indices["Chest"]
-        bl = 0.12
+        bl = 0.12 * size_scale
         sx, sy, sz = bl * 1.5, bl * 1.8, bl * 0.8
         center = (pos[0], pos[1] + sy * 0.3, pos[2] - sz * 0.7)
         p, n, idx, j, w = _box(center, sx, sy, sz, joint_idx)
-        meshes.append({"name": "Backpack", "positions": p, "normals": n, "indices": idx, "joints": j, "weights": w, "color": ACCESSORY_COLORS["backpack"]})
+        meshes.append({"name": "Backpack", "positions": p, "normals": n, "indices": idx, "joints": j, "weights": w, "color": ACCESSORY_COLORS["backpack"], "material": "accessory"})
 
     if accessories.get("glasses") and "Head" in rest_skeleton and "Head" in node_indices:
         hp = rest_skeleton["Head"]
@@ -77,8 +81,8 @@ def build_accessory_meshes(
             pp = rest_skeleton[parent]
             bl = math.sqrt((hp[0]-pp[0])**2 + (hp[1]-pp[1])**2 + (hp[2]-pp[2])**2)
         else:
-            bl = 0.15
-        r = max(bl * 0.3, 0.04)
+            bl = 0.15 * size_scale
+        r = max(bl * 0.3, 0.04) * (0.6 + 0.4 * size_scale)
         rx, ry, rz = r, r * 1.1, r * 0.85
         eye_x = rx * 0.28
         eye_y = ry * 0.15
@@ -92,6 +96,6 @@ def build_accessory_meshes(
             cy = hp[1] + eye_y
             cz = hp[2] + lens_z
             p, n, idx, j, w = _box((cx, cy, cz), lens_rx * 2, lens_ry * 2, frame_r, joint_idx)
-            meshes.append({"name": "GlassesLens", "positions": p, "normals": n, "indices": idx, "joints": j, "weights": w, "color": [0.7, 0.7, 0.8]})
+            meshes.append({"name": "GlassesLens", "positions": p, "normals": n, "indices": idx, "joints": j, "weights": w, "color": [0.7, 0.7, 0.8], "material": "accessory"})
 
     return meshes

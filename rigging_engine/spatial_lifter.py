@@ -47,7 +47,7 @@ def lift_to_3d(
 
         y_final = (fy_front + fy_side) / 2.0
 
-        x = (fx - 0.5) * 2.0
+        x = (0.5 - fx) * 2.0
         y = (0.5 - y_final) * 2.0
         z = (sx - 0.5) * 2.0
 
@@ -73,13 +73,13 @@ def apply_symmetry(
         for left_bone, right_bone in LEFT_TO_RIGHT.items():
             if left_bone in result:
                 lx, ly, lz = result[left_bone]
-                result[right_bone] = (-lx, ly, lz)
+                result[right_bone] = (-lx, ly, -lz)
     elif primary_side == "right":
         right_to_left = {v: k for k, v in LEFT_TO_RIGHT.items()}
         for right_bone, left_bone in right_to_left.items():
             if right_bone in result:
                 rx, ry, rz = result[right_bone]
-                result[left_bone] = (-rx, ry, rz)
+                result[left_bone] = (-rx, ry, -rz)
 
     return result
 

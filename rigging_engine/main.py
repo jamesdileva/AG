@@ -63,9 +63,9 @@ def run_pipeline(
 
 
 def run_animation_pipeline(
-    rest_path: str | Path,
+    rest_path: str | Path | None = None,
     frame_paths: list[str | Path] | None = None,
-    output: str = "animated.gltf",
+    output: str = "character.glb",
     y_up: bool = True,
     global_scale: float = 1.0,
     symmetric: bool = True,
@@ -75,41 +75,49 @@ def run_animation_pipeline(
     thickness_ratio: float = 0.08,
     character_dna: dict | None = None,
     source_image_path: str | None = None,
-    fmt: str = "glb",
-    use_triposr: bool = False,
-    lrm_backend: str | None = None,
+    fmt: str = "zip",
+    lrm_enabled: bool = True,
     builtin_clip: str | None = None,
     use_heat_skinning: bool = False,
+    remesh: str = "none",
+    vertex_count: int = -1,
+    texture_resolution: int = 1024,
+    skeleton_preset: str | None = None,
+    subdivide: int = 0,
+    root_motion: bool = False,
 ) -> dict:
-    rest_img = load_image(str(rest_path))
-    rest_mecanim = extract_mecanim_2d(rest_img, None)
-    rest_3d = lift_to_3d(rest_mecanim["front"], rest_mecanim["side"])
-    rest_3d = apply_symmetry(rest_3d, enabled=symmetric)
+    if skeleton_preset:
+        from .procedural_skeleton import get_procedural_skeleton
+        props = ((character_dna or {}).get("proportions") or {}) if character_dna else {}
+        features = ((character_dna or {}).get("features") or {}) if character_dna else {}
+        girth = float((character_dna or {}).get("girth", 1.0) or 1.0) if character_dna else 1.0
+        posture = ((character_dna or {}).get("posture") or {}) if character_dna else {}
+        rest_3d = get_procedural_skeleton(skeleton_preset, symmetric=symmetric,
+                                          proportions=props, features=features,
+                                          girth=girth, posture=posture)
+    else:
+        if rest_path is None:
+            raise ValueError("rest_path is required when not using --skeleton")
+        rest_img = load_image(str(rest_path))
+        rest_mecanim = extract_mecanim_2d(rest_img, None)
+        rest_3d = lift_to_3d(rest_mecanim["front"], rest_mecanim["side"])
+        rest_3d = apply_symmetry(rest_3d, enabled=symmetric)
 
-    if character_dna and character_dna.get("ai_refine", True):
-        from .ai_refiner import refine_body_proportions, refine_shoulder_width
-        rest_3d = refine_body_proportions(rest_3d, rest_mecanim["front"])
-        rest_3d = refine_shoulder_width(rest_3d, rest_mecanim["front"])
+        if character_dna and character_dna.get("ai_refine", True):
+            from .ai_refiner import refine_body_proportions, refine_shoulder_width
+            rest_3d = refine_body_proportions(rest_3d, rest_mecanim["front"])
+            rest_3d = refine_shoulder_width(rest_3d, rest_mecanim["front"])
 
     lrm_mesh = None
-    if use_triposr or lrm_backend:
-        if lrm_backend:
-            from .lrm_bridge import build_lrm_mesh_data as build_fn
-        else:
-            from .triposr_bridge import build_triposr_mesh_data as build_fn
-        src = source_image_path or str(rest_path)
-        bk = lrm_backend if lrm_backend else ("triposr" if use_triposr else None)
-        use_simplify = bk not in ("sf3d", None)
-        if use_simplify:
-            try:
-                from .image_simplifier import simplify_image
-                simplified = simplify_image(src, num_colors=10, edge_strength=0.8)
-                ai_src = simplified
-            except Exception:
-                ai_src = src
-        else:
-            ai_src = src
-        lrm_mesh = build_fn(rest_3d, ai_src, backend=bk or "auto", character_dna=character_dna)
+    if lrm_enabled and source_image_path:
+        from .lrm_bridge import build_lrm_mesh_data
+        ai_src = source_image_path or str(rest_path)
+        lrm_mesh = build_lrm_mesh_data(
+            rest_3d, ai_src,
+            backend="sf3d", character_dna=character_dna,
+            remesh=remesh, vertex_count=vertex_count,
+            texture_resolution=texture_resolution,
+        )
         if lrm_mesh is not None:
             rest_3d = lrm_mesh["retargeted_skeleton"]
 
@@ -133,9 +141,6 @@ def run_animation_pipeline(
             points = apply_symmetry(points, enabled=False)
             points = lock_bone_lengths(points, rest_lengths)
             action_frames.append(points)
-    else:
-        raise ValueError("Provide --frames or --builtin")
-
     has_sf3d_mesh = lrm_mesh is not None and lrm_mesh.get("backend_used") == "sf3d"
 
     clothing_meshes = None
@@ -154,6 +159,7 @@ def run_animation_pipeline(
         node_indices = {b: i for i, (b, _) in enumerate(BONE_HIERARCHY) if b in rest_3d}
         face_meshes = build_face_meshes(
             rest_3d, BONE_HIERARCHY, node_indices, thickness_ratio,
+            features=character_dna.get("features") if character_dna else None,
         )
 
     hair_meshes = None
@@ -181,17 +187,27 @@ def run_animation_pipeline(
             rest_3d, BONE_HIERARCHY, node_indices, character_dna, thickness_ratio,
         )
 
-    if fmt == "fbx":
-        from .fbx_exporter import export_fbx_file, extract_mesh_data, extract_animation_data
-        mesh_data = None
-        if build_mesh:
-            if lrm_mesh is not None:
-                mesh_data = extract_mesh_data(
+    body_part = None
+    if build_mesh and not has_sf3d_mesh:
+        from .character_mesh import _build_body
+        from .gltf_exporter import BONE_HIERARCHY
+        node_indices = {b: i for i, (b, _) in enumerate(BONE_HIERARCHY) if b in rest_3d}
+        body_part = _build_body(
+            rest_3d, node_indices, character_dna, thickness_ratio, remesh=remesh,
+        )
+
+    if not action_frames:
+        if fmt == "zip":
+            from .obj_exporter import export_obj_zip
+            if build_mesh and lrm_mesh is not None:
+                export_obj_zip(
                     lrm_mesh["all_pos"], lrm_mesh["all_nrm"],
-                    lrm_mesh["all_jnt"], lrm_mesh["all_idx"],
-                    global_scale,
+                    lrm_mesh["all_idx"],
+                    output, global_scale,
+                    uvs=lrm_mesh.get("uvs"),
+                    textures=lrm_mesh.get("textures"),
                 )
-            else:
+            elif build_mesh:
                 gltf, mesh_binary = build_gltf_with_mesh(
                     rest_3d, y_up=y_up, global_scale=global_scale, thickness_ratio=thickness_ratio,
                     clothing_meshes=clothing_meshes,
@@ -201,6 +217,7 @@ def run_animation_pipeline(
                     source_image_path=source_image_path,
                     character_dna=character_dna,
                     use_heat_skinning=use_heat_skinning,
+                    subdivide=subdivide,
                 )
                 mesh_node = gltf.get("meshes", [{}])[0] if gltf.get("meshes") else {}
                 prim = mesh_node.get("primitives", [{}])[0] if mesh_node else {}
@@ -234,43 +251,18 @@ def run_animation_pipeline(
                 if prim:
                     positions = _read_acc(prim["attributes"].get("POSITION"))
                     normals = _read_acc(prim["attributes"].get("NORMAL"))
-                    joints = _read_acc(prim["attributes"].get("JOINTS_0"))
                     indices = _read_acc(prim.get("indices"))
-                    mesh_data = extract_mesh_data(positions, normals, joints, indices, global_scale)
-
-        _rest_lengths = compute_bone_lengths_map(rest_3d)
-        processed = [lock_bone_lengths(f, _rest_lengths) for f in action_frames]
-        rest_rots = compute_bone_rest_rotations(rest_3d)
-
-        if frame_steps is None:
-            frame_steps = list(range(len(processed)))
-        times = [float(t) for t in frame_steps]
-
-        from .animation import compute_pose_deltas
-        anim_rotations: dict[str, list[float]] = {}
-        for bone_name in REST_POSE_BONES:
-            if bone_name not in rest_3d:
-                continue
-            frames_q: list[float] = []
-            for frame in processed:
-                if bone_name in frame:
-                    delta = compute_pose_deltas(
-                        {bone_name: frame[bone_name]},
-                        {bone_name: rest_3d.get(bone_name, (0, 0, 0))},
-                        {bone_name: rest_rots.get(bone_name, [0, 0, 0, 1])},
-                    )
-                    q = delta.get(bone_name, [0.0, 0.0, 0.0, 1.0])
+                    export_obj_zip(positions, normals, indices, output, global_scale)
                 else:
-                    q = [0.0, 0.0, 0.0, 1.0]
-                frames_q.extend(q)
-            anim_rotations[bone_name] = frames_q
-
-        anim_data = extract_animation_data(times, anim_rotations)
-
-        if output.lower().endswith(".glb") or output.lower().endswith(".gltf"):
-            output = output.rsplit(".", 1)[0] + ".fbx"
-        export_fbx_file(rest_3d, output, global_scale=global_scale, mesh_data=mesh_data, animations=[anim_data])
+                    raise ValueError("No mesh data available for OBJ export")
+            else:
+                raise ValueError("No mesh data available for OBJ export")
+        else:
+            raise ValueError(f"Unsupported static format: '{fmt}'. Use 'zip' for static mesh export.")
     else:
+        # Animated export always uses GLB format
+        if not output.lower().endswith(".glb"):
+            output = output.rsplit(".", 1)[0] + ".glb"
         export_animated_gltf_file(
             rest_3d, action_frames,
             output_path=output,
@@ -288,6 +280,8 @@ def run_animation_pipeline(
             lrm_mesh_data=lrm_mesh,
             character_dna=character_dna,
             use_heat_skinning=use_heat_skinning,
+            subdivide=subdivide,
+            root_motion=root_motion,
         )
 
     from .topology_validator import validate_symmetry, count_bones_per_group
@@ -331,10 +325,11 @@ def main():
     static_p.add_argument("--asymmetric", action="store_true", help="Disable enforced symmetry (for action poses)")
 
     anim_p = sub.add_parser("animate", help="Build an animated skeleton from sequential poses or built-in clips")
-    anim_p.add_argument("--rest", required=True, help="Base T-pose/rest image")
+    anim_p.add_argument("--rest", help="Base T-pose/rest image (optional when --skeleton is used)")
+    anim_p.add_argument("--skeleton", choices=["default", "tall", "short"], help="Use procedural skeleton preset instead of image-based extraction")
     anim_p.add_argument("--frames", nargs="+", help="Action pose images (in sequence)")
     anim_p.add_argument("--builtin", choices=["idle", "walk", "run"], help="Use built-in animation clip instead of --frames")
-    anim_p.add_argument("--output", default="animated.glb")
+    anim_p.add_argument("--output", default="character.zip")
     anim_p.add_argument("--z-up", action="store_true")
     anim_p.add_argument("--scale", type=float, default=1.0)
     anim_p.add_argument("--name", default="Action", help="Animation track name")
@@ -342,20 +337,28 @@ def main():
     anim_p.add_argument("--no-mesh", action="store_true", help="Export skeleton-only (no procedural stick mesh)")
     anim_p.add_argument("--dna", help="Path to character DNA JSON file for clothing generation")
     anim_p.add_argument("--texture", help="Source image path for per-vertex color extraction")
-    anim_p.add_argument("--format", choices=["glb", "fbx"], default="glb", help="Output format (default: glb)")
     anim_p.add_argument("--multi-anim", action="store_true", help="Generate multi-animation GLB with all frames as separate clips")
-    anim_p.add_argument("--triposr", action="store_true", help="Use TripoSR AI mesh (legacy, prefer --lrm)")
-    anim_p.add_argument("--lrm", choices=["auto", "triposr", "sf3d"], default=None, const="auto", nargs="?", help="Use LRM backend for AI mesh generation (auto, triposr, sf3d)")
+    anim_p.add_argument("--lrm", action="store_true", default=True, help="Enable AI mesh generation via SF3D (default: on)")
     anim_p.add_argument("--analyze", action="store_true", help="Auto-analyze character DNA from rest image (replaces --dna)")
     anim_p.add_argument("--meta", action="store_true", help="Generate Unity .meta files alongside export")
     anim_p.add_argument("--unitypackage", action="store_true", help="Generate .unitypackage with .meta + .prefab (implies --meta)")
     anim_p.add_argument("--heat-skinning", action="store_true", help="Use heat-diffusion skinning for cleaner bone weight isolation")
     anim_p.add_argument("--asymmetric", action="store_true", help="Disable enforced symmetry on rest pose (for asymmetrical characters)")
+    anim_p.add_argument("--subdivide", type=int, default=0, help="Subdivide procedural mesh N times for higher quality (default: 0)")
+    anim_p.add_argument("--texture-res", type=int, default=1024, choices=[256, 512, 1024, 2048, 4096], help="Texture resolution (default: 1024)")
+    anim_p.add_argument("--root-motion", action="store_true", dest="root_motion", help="Export Hips translation channel for root motion (default: off)")
+    weapon_p = sub.add_parser("weapon", help="Generate a standalone weapon mesh from a 2D image (no skeleton)")
+    weapon_p.add_argument("--image", required=True, help="Weapon 2D image (front/isolated)")
+    weapon_p.add_argument("--output", default="weapon.zip", help="Output path (.obj, .zip)")
+    weapon_p.add_argument("--device", default="auto", help="Device to run on (auto, cpu, cuda)")
+    weapon_p.add_argument("--remesh", type=str, default="quad", choices=["none", "triangle", "quad"], help="Remesh mode (default: quad)")
+    weapon_p.add_argument("--vertex-count", type=int, default=50000, help="Target vertex count after remesh (default: 50000)")
+    weapon_p.add_argument("--texture-res", type=int, default=2048, choices=[256, 512, 1024, 2048, 4096], help="Texture resolution (default: 2048)")
 
     batch_p = sub.add_parser("batch", help="Batch process a directory of T-pose images")
     batch_p.add_argument("--input-dir", required=True, help="Directory containing T-pose images")
     batch_p.add_argument("--output-dir", default="poses/batch", help="Output directory (default: poses/batch)")
-    batch_p.add_argument("--format", choices=["glb", "fbx"], default="glb", help="Output format")
+    batch_p.add_argument("--format", choices=["zip", "glb"], default="zip", help="Output format")
     batch_p.add_argument("--builtin", choices=["idle", "walk", "run"], default="idle", help="Built-in animation clip")
     batch_p.add_argument("--build-mesh", action="store_true", default=True, help="Build procedural mesh (default: on)")
     batch_p.add_argument("--no-mesh", action="store_true", dest="no_mesh", help="Disable mesh generation")
@@ -377,6 +380,9 @@ def main():
     args = parser.parse_args()
 
     if args.command == "animate":
+        skeleton_preset = getattr(args, "skeleton", None)
+        if not skeleton_preset and not args.rest:
+            parser.error("--rest is required when --skeleton is not used")
         dna = None
         if args.analyze:
             from .character_analyzer import analyze_character
@@ -384,7 +390,7 @@ def main():
         elif args.dna:
             with open(args.dna) as f:
                 dna = json.load(f)
-        elif (args.triposr or args.lrm) and args.texture:
+        elif args.lrm and args.texture:
             from .character_analyzer import analyze_character
             dna = analyze_character(image_path=args.texture)
         result = run_animation_pipeline(
@@ -399,12 +405,15 @@ def main():
             build_mesh=not args.no_mesh,
             character_dna=dna,
             source_image_path=args.texture,
-            fmt=args.format,
-            use_triposr=args.triposr,
-            lrm_backend=args.lrm,
+            fmt="glb" if (args.builtin or args.frames) else "zip",
+            lrm_enabled=args.lrm,
             builtin_clip=args.builtin,
             use_heat_skinning=getattr(args, "heat_skinning", False),
-        )
+            texture_resolution=args.texture_res,
+skeleton_preset=skeleton_preset,
+              subdivide=getattr(args, "subdivide", 0),
+              root_motion=getattr(args, "root_motion", False),
+          )
         if getattr(args, "meta", False) or getattr(args, "unitypackage", False):
             from .unity_meta import write_meta_file, read_guid_from_meta, write_controller_meta_file
             from .unity_prefab import write_prefab_file
@@ -423,8 +432,30 @@ def main():
             print(f"  Unity .meta + .controller + .prefab written for {result['output_path']}")
             if getattr(args, "unitypackage", False):
                 from .unity_package_builder import build_unitypackage
-                upkg_path = build_unitypackage(result["output_path"], clip_names=clip_names)
-                print(f"  Unity package: {upkg_path}")
+                from .unity_material import _compose_material_specs
+                from .texture_generator import bake_material_textures
+                # Derive one URP Lit material per distinct material slot from the
+                # character's sub-mesh parts (skin / shirt / eye-glow / ...).
+                all_parts = []
+                if body_part:
+                    all_parts.append(body_part)
+                for grp in (clothing_meshes, face_meshes, hair_meshes, accessory_meshes):
+                    if grp:
+                        all_parts.extend(grp)
+                material_specs = _compose_material_specs(all_parts)
+                # Bake per-material albedo/normal/ORM textures and attach paths.
+                detail = float((character_dna or {}).get("skin_detail", 0.5))
+                fabric = float((character_dna or {}).get("fabric_roughness", 0.3))
+                material_specs = bake_material_textures(
+                    all_parts, material_specs,
+                    size=args.texture_res if hasattr(args, 'texture_res') else 1024,
+                    detail_strength=max(0.0, min(1.0, detail)),
+                    fabric_roughness=max(0.0, min(1.0, fabric)),
+                )
+                upkg_path = build_unitypackage(
+                    result["output_path"], clip_names=clip_names, materials=material_specs,
+                )
+                print(f"  Unity package: {upkg_path} ({len(material_specs)} URP materials)")
     elif args.command == "batch":
         from .unity_meta import write_meta_file
         from .unity_prefab import write_prefab_file
@@ -432,7 +463,7 @@ def main():
         input_dir = Path(args.input_dir)
         output_dir = Path(args.output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
-        ext = ".fbx" if args.format == "fbx" else ".glb"
+        ext = ".zip" if args.format == "zip" else ".glb"
         images = sorted(p for p in input_dir.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"))
         if not images:
             print(f"No images found in {input_dir}")
@@ -452,6 +483,7 @@ def main():
                     output=str(out),
                     build_mesh=not args.no_mesh,
                     fmt=args.format,
+                    lrm_enabled=True,
                     builtin_clip=args.builtin if args.builtin else "idle",
                     character_dna=dna,
                     global_scale=args.scale,
@@ -486,6 +518,18 @@ def main():
         with open(report, "w") as f:
             json.dump(results, f, indent=2)
         print(f"Batch complete. Report: {report}")
+        return
+    elif args.command == "weapon":
+        from .weapon_mesh import generate_weapon
+        result = generate_weapon(
+            image_path=args.image,
+            output_path=args.output,
+            device=args.device,
+            remesh=args.remesh,
+            vertex_count=args.vertex_count,
+            texture_resolution=args.texture_res,
+        )
+        print(json.dumps(result, indent=2))
         return
     elif args.command == "web":
         from .web_demo import main as web_main

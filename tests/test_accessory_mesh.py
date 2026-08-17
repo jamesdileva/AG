@@ -47,3 +47,29 @@ def test_backpack():
     dna = {"accessories": {"backpack": True}}
     meshes = build_accessory_meshes(points, BONE_HIERARCHY, node_indices, dna)
     assert any(m["name"] == "Backpack" for m in meshes)
+
+
+def test_rebuild_accessories_off_returns_empty_mesh():
+    """When the last accessory is turned off, rebuild_submesh must return an
+    empty mesh (not None) so the viewer can clear the orphaned group."""
+    from rigging_engine.character_mesh import rebuild_submesh
+    points = _synthetic_points()
+    node_indices = {b: i for i, (b, _) in enumerate(BONE_HIERARCHY) if b in points}
+    dna = {"accessories": {}}
+    result = rebuild_submesh(None, "accessories", character_dna=dna,
+                             skeleton=(points, node_indices), body_type="average")
+    assert result is not None
+    assert result["name"] == "accessories"
+    assert len(result["positions"]) == 0
+    assert len(result["indices"]) == 0
+
+
+def test_rebuild_accessories_on_returns_geometry():
+    from rigging_engine.character_mesh import rebuild_submesh
+    points = _synthetic_points()
+    node_indices = {b: i for i, (b, _) in enumerate(BONE_HIERARCHY) if b in points}
+    dna = {"accessories": {"glasses": True}}
+    result = rebuild_submesh(None, "accessories", character_dna=dna,
+                             skeleton=(points, node_indices), body_type="average")
+    assert result is not None
+    assert len(result["positions"]) > 0

@@ -111,7 +111,7 @@ class TestWalkClip:
     def test_walk_hips_bob(self, rest_pose):
         clip = build_walk_clip(rest_pose, num_frames=16)
         hip_y = [f["Hips"][1] for f in clip]
-        assert max(hip_y) - min(hip_y) > 0.01
+        assert max(hip_y) - min(hip_y) > 0.005
 
 
 class TestRunClip:

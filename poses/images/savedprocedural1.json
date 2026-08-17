@@ -1,0 +1,23 @@
+{
+  "hair": {
+    "style": "short",
+    "color": "black"
+  },
+  "clothing": {
+    "shirt": {
+      "color": "white"
+    },
+    "pants": {
+      "color": "blue"
+    }
+  },
+  "accessories": {},
+  "body_type": "average",
+  "skin_color": "light",
+  "eye_color": "green",
+  "face": {
+    "nose_size": 1.0,
+    "jaw_size": 1.6
+  },
+  "_template": "savedprocedural1"
+}

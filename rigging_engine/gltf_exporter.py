@@ -7,7 +7,7 @@ import struct
 from typing import Any
 import numpy as np
 
-from .config import MECANIM_BONES
+from .config import MECANIM_BONES, unity_bone_name, INTERNAL_FROM_UNITY, UNITY_HUMANOID_BONES
 
 BONE_HIERARCHY: list[tuple[str, str | None]] = [
     ("Hips", None),
@@ -33,6 +33,15 @@ BONE_HIERARCHY: list[tuple[str, str | None]] = [
     ("RightUpperLegTwist", "RightUpperLeg"),
     ("RightLowerLeg", "RightUpperLeg"),
     ("RightFoot", "RightLowerLeg"),
+    # Optional species-anatomy bones (only present when a species requests them).
+    ("Tail", "Hips"),
+    ("TailMid", "Tail"),
+    ("TailEnd", "TailMid"),
+    ("LeftEar", "Head"),
+    ("RightEar", "Head"),
+    ("Snout", "Head"),
+    ("Brow", "Head"),
+    ("Jaw", "Head"),
 ]
 
 TWIST_BONE_PARENTS: dict[str, str] = {
@@ -124,13 +133,7 @@ def _compute_local_transforms(
             pp = points_3d[parent_name]
             local_pos = [wp[0] - pp[0], wp[1] - pp[1], wp[2] - pp[2]]
 
-        child = _find_child(bone_name)
-        if child and child in points_3d:
-            cp = points_3d[child]
-            direction = (cp[0] - wp[0], cp[1] - wp[1], cp[2] - wp[2])
-            rotation = _quaternion_from_to((0.0, 1.0, 0.0), direction)
-        else:
-            rotation = [0.0, 0.0, 0.0, 1.0]
+        rotation = [0.0, 0.0, 0.0, 1.0]
 
         transforms[bone_name] = {
             "translation": local_pos,
@@ -192,7 +195,7 @@ def build_gltf(
         t = transforms[bone_name]
         tr = [v * global_scale for v in t["translation"]]
         node = {
-            "name": bone_name,
+            "name": unity_bone_name(bone_name),
             "translation": tr,
             "rotation": t["rotation"],
         }
@@ -211,12 +214,9 @@ def build_gltf(
     root_indices = sorted([v for k, v in node_indices.items() if parent_map.get(k) is None])
 
     joint_indices = [node_indices[b] for b, _ in BONE_HIERARCHY if b in node_indices]
-    joint_matrices = [
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
-    ] * len(joint_indices)
+    from .mesh_builder import compute_inverse_bind_matrices
+    present_hierarchy = [(b, p) for b, p in BONE_HIERARCHY if b in node_indices]
+    joint_matrices = compute_inverse_bind_matrices(nodes, present_hierarchy, node_indices)
     matrix_data = struct.pack(f"<{16 * len(joint_indices)}f", *joint_matrices)
     matrix_bytes = list(matrix_data)
 
@@ -256,12 +256,20 @@ def build_gltf_with_mesh(
     lrm_mesh_data: dict[str, Any] | None = None,
     character_dna: dict | None = None,
     use_heat_skinning: bool = False,
+    subdivide: int = 0,
+    uvs: list[float] | None = None,
+    procedural_textures: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], bytes]:
     from .mesh_builder import _build_bone_boxes, compute_inverse_bind_matrices
 
     gltf = build_gltf(points_3d, y_up=y_up, global_scale=global_scale)
     nodes = gltf["nodes"]
-    node_indices = {n["name"]: idx for idx, n in enumerate(nodes)}
+    # Node display names are Unity Humanoid names; keep internal ids as keys so
+    # downstream lookups (node_indices["LeftUpperArm"]) still work.
+    node_indices = {
+        INTERNAL_FROM_UNITY.get(n["name"], n["name"]): idx
+        for idx, n in enumerate(nodes)
+    }
 
     from .physics_bones import build_physics_bones, get_physics_hierarchy
     physics_points = build_physics_bones(
@@ -312,6 +320,11 @@ def build_gltf_with_mesh(
         positions, normals, joints, weights, indices = _build_bone_boxes(
             points_3d, BONE_HIERARCHY, node_indices, thickness_ratio,
         )
+        if subdivide and subdivide > 0:
+            from .mesh_builder import subdivide_mesh
+            positions, normals, indices, joints, weights = subdivide_mesh(
+                positions, normals, indices, joints, weights, levels=subdivide,
+            )
 
     _TWIST_NAMES = {"LeftUpperArmTwist", "RightUpperArmTwist", "LeftUpperLegTwist", "RightUpperLegTwist"}
     auto_bones = [b for b, _ in BONE_HIERARCHY if b in points_3d and b not in _TWIST_NAMES]
@@ -397,6 +410,8 @@ def build_gltf_with_mesh(
                 "start_idx": start_idx,
                 "num_indices": ni,
                 "color": color,
+                "emissive": fm.get("emissive", 0.0),
+                "material_hint": fm.get("material"),
                 "indices": list(fm_indices),
             })
 
@@ -590,7 +605,11 @@ def build_gltf_with_mesh(
             preset = "leather" if _is_dark_color(cr["color"]) else "cloth"
             gltf["materials"].append(make_material(preset, base_color=cr["color"]))
         for fr in face_ranges:
-            gltf["materials"].append(make_material("skin", base_color=fr["color"]))
+            gltf["materials"].append(make_material(
+                "skin", base_color=fr["color"],
+                emissive=fr.get("emissive", 0.0),
+                emissive_color=[1.0, 1.0, 1.0] if fr.get("material_hint") == "eye" else None,
+            ))
         for hr in hair_ranges:
             gltf["materials"].append(make_material("hair", base_color=hr["color"]))
         for ar in accessory_ranges:
@@ -685,6 +704,42 @@ def build_gltf_with_mesh(
                     gltf["materials"][0]["pbrMetallicRoughness"]["metallicRoughnessTexture"] = {"index": tex_mr_idx, "texCoord": 0}
             except Exception:
                 pass
+        except Exception:
+            pass
+    elif procedural_textures and has_submeshes and uvs and len(uvs) >= 3:
+        # Pure procedural character (no source image, no SF3D): embed the
+        # generated detail albedo + normal so the GLB ships a textured skin
+        # instead of flat COLOR_0 only. Mirrors the SF3D/image texture wiring.
+        try:
+            tex_indices: dict[str, int] = {}
+            for tex in procedural_textures:
+                kind = tex.get("kind")
+                data = tex.get("data")
+                if not data:
+                    continue
+                mime = tex.get("mimeType", "image/png")
+                bv_idx = len(bv_list)
+                img_off = len(byte_buffer_mutable)
+                byte_buffer_mutable.extend(data)
+                pad_img = (4 - len(data) % 4) % 4
+                byte_buffer_mutable.extend(b"\x00" * pad_img)
+                bv_list.append({"buffer": 0, "byteOffset": img_off, "byteLength": len(data)})
+                img_idx = len(gltf.get("images", []))
+                gltf.setdefault("images", []).append({"mimeType": mime, "bufferView": bv_idx})
+                tex_idx = len(gltf.get("textures", []))
+                gltf.setdefault("textures", []).append({"sampler": 0, "source": img_idx})
+                gltf.setdefault("samplers", []).append({
+                    "magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497,
+                })
+                tex_indices[kind] = tex_idx
+            if gltf.get("materials") and len(gltf["materials"]) > 0:
+                body_mat = gltf["materials"][0]
+                body_mat.setdefault("pbrMetallicRoughness", {})
+                if "albedo" in tex_indices:
+                    body_mat["pbrMetallicRoughness"]["baseColorTexture"] = {
+                        "index": tex_indices["albedo"], "texCoord": 0}
+                if "normal" in tex_indices:
+                    body_mat["normalTexture"] = {"index": tex_indices["normal"], "texCoord": 0}
         except Exception:
             pass
 
@@ -858,11 +913,13 @@ def export_gltf_file(
 def validate_mecanim_compliance(
     gltf: dict[str, Any],
 ) -> dict[str, Any]:
+    # glTF node names are Unity Humanoid names; validate against that set.
     node_names = {n.get("name", "") for n in gltf.get("nodes", [])}
-    found = [b for b in MECANIM_REQUIRED_15 if b in node_names]
-    missing = [b for b in MECANIM_REQUIRED_15 if b not in node_names]
+    required = UNITY_HUMANOID_BONES
+    found = [b for b in required if b in node_names]
+    missing = [b for b in required if b not in node_names]
     return {
-        "total_required": len(MECANIM_REQUIRED_15),
+        "total_required": len(required),
         "bones_found": len(found),
         "bones_missing": missing,
         "compliant": len(missing) == 0,

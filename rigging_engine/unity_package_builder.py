@@ -7,6 +7,7 @@ from pathlib import Path
 from .unity_meta import _generate_guid, write_meta_file, write_prefab_meta_file, write_controller_meta_file, read_guid_from_meta
 from .unity_prefab import write_prefab_file, PREFAB_TEMPLATE
 from .unity_controller import write_controller_file, compute_controller_file_id
+from .unity_material import add_materials_to_package
 
 
 def build_unitypackage(
@@ -14,6 +15,7 @@ def build_unitypackage(
     output_path: str | Path | None = None,
     asset_folder: str = "Assets/MyCharacter",
     clip_names: list[str] | None = None,
+    materials: list[dict] | None = None,
 ) -> str:
     glb_path = str(glb_path)
     if output_path is None:
@@ -52,6 +54,9 @@ def build_unitypackage(
         _add_to_tar(tar, controller_guid, "asset.meta", controller_meta_path, "r")
         _add_to_tar(tar, controller_guid, "pathname", None, None,
                     content=os.path.join(asset_folder, os.path.basename(controller_path)))
+
+        if materials:
+            add_materials_to_package(tar, asset_folder, materials)
 
     with open(output_path, "wb") as f:
         f.write(buf.getvalue())
